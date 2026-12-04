@@ -1779,7 +1779,7 @@ def login_cookie(auth, gate="", track=True):
                 if gate:
                     raise M2KError(f"webmail 的 SSO 閘門沒接受貼上的 Cookie（登入入口被導向 {path}）："
                                    "閘門 session 已失效或過期，與帳號或密碼對錯無關；" + COOKIE_HOWTO + "。"
-                                   + ("此部署另有共用通行證：重新連接 connector 時把 Cookie 欄留空即可改用。"
+                                   + ("此部署另有共用通行證：OAuth 重新連接時把 Cookie 欄留空即可改用。"
                                       if shared_gate() else ""))
                 raise M2KError(f"webmail 登入入口被導向 {path}（SSO 閘門），"
                                "無法用帳密自動換 session，需要先提供 SSO 閘門的 Cookie；"

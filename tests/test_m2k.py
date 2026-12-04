@@ -3374,6 +3374,22 @@ try:
     os.utime(_tmp_new, ns=(_st0.st_atime_ns, _st0.st_mtime_ns))
     os.replace(_tmp_new, _gf)
     check("shared_gate：同大小、同 mtime 的原子替換（inode 變）也會重讀", m2kcal.shared_gate() == "_oauth2_proxy_0=BBBB")
+    _real_stat = os.stat
+    class _St:                        # 只有 inode 會變的 stat 結果：隔離出簽章裡 st_ino 的作用
+        def __init__(self, st, ino): self.st_mtime_ns, self.st_size, self.st_ctime_ns, self.st_ino = 7, 7, 7, ino
+    _ino = [1]
+    m2kcal.os.stat = lambda pth, *a, **k: _St(_real_stat(pth), _ino[0]) if pth == _gf else _real_stat(pth, *a, **k)
+    try:
+        open(_gf, "w").write("_oauth2_proxy_0=OLD")
+        m2kcal.shared_gate()
+        open(_gf, "w").write("_oauth2_proxy_0=NEW")
+        stale = m2kcal.shared_gate()
+        _ino[0] = 2
+        fresh_ = m2kcal.shared_gate()
+    finally:
+        m2kcal.os.stat = _real_stat
+    check("shared_gate：簽章只有 inode 變（mtime／大小／ctime 都沒變）也會重讀；inode 沒變則沿用快取",
+          stale == "_oauth2_proxy_0=OLD" and fresh_ == "_oauth2_proxy_0=NEW")
     os.remove(_gf)
     os.mkdir(_gf)                     # 讀不了的檔案（目錄在 root 下也一定開不起來）
     m2kcal._audit_seen.clear()
@@ -3394,13 +3410,15 @@ try:
     open(_gf, "w").write(_SG)
     _sv_saved6 = (srv._explicit_cookie, srv._auth, m2kcal.session_cookie)
     _calls6 = []
-    def _sc6(auth, force=False, gate=""): _calls6.append((force, gate)); return "K:" + gate
+    _auths6 = []
+    def _sc6(auth, force=False, gate=""): _calls6.append((force, gate)); _auths6.append(auth); return "K:" + gate
     m2kcal.session_cookie = _sc6
     srv._auth = lambda ctx: ("u", "me@example.com", "pw")
     try:
         srv._explicit_cookie = lambda ctx: ""
         check("沒貼 Cookie 但部署有共用閘門 → 用共用的換這個人自己的 key（身分仍是本人的帳密）",
-              srv._cookie(None) == "K:" + _SG and _calls6[-1] == (False, _SG) and srv._gate(None) == _SG)
+              srv._cookie(None) == "K:" + _SG and _calls6[-1] == (False, _SG) and srv._gate(None) == _SG
+              and _auths6[-1] == ("u", "me@example.com", "pw"))
         srv._explicit_cookie = lambda ctx: "key=MINE; _oauth2_proxy_0=OWN"
         check("自己貼了閘門 cookie → 用自己的，不用共用的",
               srv._cookie(None) == "K:_oauth2_proxy_0=OWN" and srv._gate(None) == "_oauth2_proxy_0=OWN")
@@ -3473,11 +3491,14 @@ try:
 
             # 已快取的 session 中途過期（最常見）：fetch 回「過期」→ 重換 → 顯示共用閘門失效，每個同樣過期的人都一樣
             _bi.__import__ = _dead_login()
-            def _fetch_expired(ck, em, s_, e_): raise m2kcal.M2KError("webmail 的 SSO 閘門沒接受這組 Cookie（HTTP 302）。已失效、過期；請重貼")
+            def _fetch_expired(ck, em, s_, e_):
+                if em.startswith("c@"): raise m2kcal.M2KError("查無此帳號：" + em)
+                raise m2kcal.M2KError("webmail 的 SSO 閘門沒接受這組 Cookie（HTTP 302）。已失效、過期；請重貼")
             _ctx_h = type("C", (), {"headers": None})()
-            _got, _dr = srv._others_schedule("old-cookie", ["a@x.com", "b@x.com"], dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 2), _ctx_h, fetch=_fetch_expired)
-            check("_others_schedule：重換因共用閘門失效而失敗 → 每個人都顯示『請通知管理者』，不是『請重貼 Cookie』",
-                  all("管理者" in str(v) and "重貼" not in str(v) for v in _got.values()) and len(_got) == 2)
+            _got, _dr = srv._others_schedule("old-cookie", ["a@x.com", "b@x.com", "c@x.com"], dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 2), _ctx_h, fetch=_fetch_expired)
+            check("_others_schedule：重換因共用閘門失效而失敗 → 過期的人都顯示『請通知管理者』，不是『請重貼 Cookie』",
+                  all("管理者" in str(_got[k]) and "重貼" not in str(_got[k]) for k in ("a@x.com", "b@x.com")) and len(_got) == 3)
+            check("_others_schedule：別種錯誤（查無此帳號）不會被重換失敗的原因蓋掉", "查無此帳號" in str(_got["c@x.com"]))
 
             _bi.__import__ = _dead_login()
             _sv_pc, _sv_ck1 = m2kcal.public_calendars, srv._cookie
@@ -3504,6 +3525,18 @@ try:
                 srv._cookie = _sv_ck2
             check("_calsrv：寫入時 session 過期、重換失敗 → 說共用閘門失效並註明這次沒有寫入",
                   _cs_err is not None and "管理者" in str(_cs_err) and "這次沒有寫入行事曆" in str(_cs_err))
+            srv._cookie = lambda ctx, force=False: ("cached; key=1" if not force else _sv_ck2(ctx, force=True))
+            _bi.__import__ = _dead_login()
+            try:
+                _cs2 = srv._calsrv(_ctx_h, "me@example.com")
+                _cs2._send = lambda method, path, cookie, form=None, params=None: (401, "", "")
+                _cs2_err = None
+                try: _cs2._call("GET", "/x")
+                except m2kcal.M2KError as e: _cs2_err = e
+            finally:
+                srv._cookie = _sv_ck2
+            check("Calsrv._call 收到 401 → 重換失敗的原因（共用閘門失效）原樣丟出，不是「重新登入後仍失敗」那句舊訊息",
+                  _cs2_err is not None and "管理者" in str(_cs2_err) and "重新登入後仍失敗" not in str(_cs2_err))
 
             # 自己貼的閘門 cookie 失效：維持原說法；共用檔存在時多提示「留空改用共用通行證」
             srv._explicit_cookie = lambda ctx: "_oauth2_proxy_0=OWN"
@@ -3530,12 +3563,17 @@ try:
         _bi.__import__ = _install_capture_login("", [], status=200)
         try:
             m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear(); m2kcal._auth_fail.clear()
+            _k_nk = m2kcal._cred_key("me@example.com", "pw")
+            m2kcal._auth_fail[_k_nk] = (2, time.time() - 5000); m2kcal._probing.add(_k_nk)     # 已被封鎖、到期後放行了一次試探
             srv._cookie(None)
+            _probe_released = _k_nk not in m2kcal._probing and m2kcal._auth_fail[_k_nk] == (2, 0.0)
+            m2kcal._auth_fail.clear(); m2kcal._probing.clear()
             _d_nk = srv._no_session_detail()
             _exp = [t for (_m, t) in m2kcal._login_fail_cache.values()]
             check("共用閘門下沒拿到 key → 照實說密碼可能不對、且提到共用通行證與管理者，不誤報成通行證失效",
                   "可能不對" in _d_nk and "共用 SSO 閘門通行證" in _d_nk and "已失效或過期" not in _d_nk)
             check("共用閘門下沒拿到 key → 不計入憑證失效（否則連 CalDAV 一起被擋 15 分鐘）", not m2kcal._auth_fail)
+            check("共用閘門下沒拿到 key → 放掉試探名額（結論不明，不該再擋一個週期）、連續次數沒變", _probe_released)
             check("共用閘門下沒拿到 key → 負快取約 15 分鐘（不是 2 分鐘就再送一次密碼）",
                   len(_exp) == 1 and 800 < _exp[0] - time.time() <= 900)
             # 對照：自己貼的閘門 cookie 下同樣沒拿到 key → 照舊計入、負快取 2 分鐘

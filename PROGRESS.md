@@ -10,6 +10,7 @@
 - 共用通行證失效（帶了閘門 cookie 仍被導去 SSO）→ 由 `login_cookie` 產生訊息「請通知管理者更新」並留日誌 `m2k-shared-gate-rejected`；
   session 過期後重換的呼叫點（他人行程、公用行事曆、寫入）用 `_cookie_refresh` 把這個原因原樣丟出，不退回「請重貼 Cookie」。
   自己貼的失效維持原說法，有共用檔時多提示「重新連接時 Cookie 欄留空即可改用共用通行證」。
+  沒有共用檔時這也讓重換失敗的訊息變準：改顯示真正原因（例如密碼不對、被導去 SSO），不再一律叫人重貼 Cookie。
 - 共用通行證只給 OAuth 登入與 stdio（`_may_use_shared_gate`）；HTTP Basic 不套用，免得陌生人借管理者 SSO session 試密碼。
 - 共用閘門下登入「沒拿到 key」不計入憑證失效（可能是 session 綁閘門身分，計了會連 CalDAV 一起擋），負快取拉長到 15 分鐘。
 - 檔案簽章含 inode／ctime（原子替換同大小也重讀）、吃 BOM、讀不了留 `m2k-shared-gate-unreadable`。
