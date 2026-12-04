@@ -1697,6 +1697,40 @@ def gate_cookie(raw):
     return "; ".join(pairs)
 
 
+GATE_FILE_DEFAULT = "/data/gate-cookie"
+# 路徑 -> ((mtime_ns, size, inode, ctime_ns), 閘門 cookie)：檔案一改就重讀，不必重啟。
+# 簽章含 inode／ctime，所以「寫新檔再 mv 蓋過去」（inode 變）即使大小與 mtime 一樣也會重讀
+_gate_file_cache: dict = {}
+
+
+def shared_gate():
+    """部署端共用的 SSO 閘門 cookie（管理者把已登入瀏覽器的整串 Cookie 存進 M2K_GATE_COOKIE_FILE，
+    預設 /data/gate-cookie）。只共用「閘門通行證」：每個人仍用自己的應用程式專用密碼換自己的 key，
+    讀寫都是本人身分。沒有檔案、讀不到、裡面沒有閘門 cookie 都回空字串（後兩者會留稽核日誌）。"""
+    path = os.environ.get("M2K_GATE_COOKIE_FILE", GATE_FILE_DEFAULT)
+    try:
+        st = os.stat(path)
+        sig = (st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns)
+        hit = _gate_file_cache.get(path)
+        if hit and hit[0] == sig:
+            return hit[1]
+        with open(path, encoding="utf-8-sig") as f:      # 記事本存檔會帶 BOM
+            raw = f.read(64 * 1024)
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeDecodeError) as err:         # 權限不對、不是文字檔：管理者放了卻沒生效，要看得到
+        audit(f"m2k-shared-gate-unreadable {type(err).__name__}", key=("sharedgate-unreadable", path), every=3600)
+        return ""
+    gate = gate_cookie(raw)
+    if raw.strip() and not gate:
+        audit("m2k-shared-gate-unusable file_has_no_oauth2_proxy_cookie", key=("sharedgate-bad", path), every=3600)
+    _gate_file_cache[path] = (sig, gate)
+    return gate
+
+
+_SHARED_FAIL_TTL = 900        # 共用閘門下「沒拿到 key」的負快取：多半不是密碼問題，別每 2 分鐘就送一次密碼
+
+
 def login_cookie(auth, gate="", track=True):
     """POST /cgi-bin/login 換 webmail session。回可直接當 Cookie 標頭送的字串：
     有 gate（使用者貼的 _oauth2_proxy* 閘門 cookie）就是 '<gate>; key=<值>'，否則 'key=<值>'。
@@ -1708,6 +1742,7 @@ def login_cookie(auth, gate="", track=True):
     url, user, pwd = auth
     headers = {"User-Agent": "Mozilla/5.0 (m2k-calendar)",
                "Referer": M2K_BASE + _LOGIN_PATH + "?index=1&lang=tw"}
+    shared = bool(gate) and gate == shared_gate()        # 用的是部署端的共用通行證，不是使用者自己貼的
     if gate:
         headers["Cookie"] = gate
     try:
@@ -1736,9 +1771,16 @@ def login_cookie(auth, gate="", track=True):
             path = urlparse(loc).path or loc
             if path.startswith("/oauth2/"):
                 # 實測：被轉去 oauth2-proxy 發生在驗證密碼之前，換不到跟密碼對錯無關
+                if shared:
+                    # 使用者自己修不了：講清楚該找誰，並留一行給管理者看的日誌
+                    audit("m2k-shared-gate-rejected", key=("sharedgate-rejected",), every=600)
+                    raise M2KError("部署的共用 SSO 閘門 Cookie 已失效或過期，與你的帳密無關；請通知管理者更新。"
+                                   "也可以重新連接 connector，在登入頁貼上你自己的 Cookie。")
                 if gate:
                     raise M2KError(f"webmail 的 SSO 閘門沒接受貼上的 Cookie（登入入口被導向 {path}）："
-                                   "閘門 session 已失效或過期，與帳號或密碼對錯無關；" + COOKIE_HOWTO + "。")
+                                   "閘門 session 已失效或過期，與帳號或密碼對錯無關；" + COOKIE_HOWTO + "。"
+                                   + ("此部署另有共用通行證：OAuth 重新連接時把 Cookie 欄留空即可改用。"
+                                      if shared_gate() else ""))
                 raise M2KError(f"webmail 登入入口被導向 {path}（SSO 閘門），"
                                "無法用帳密自動換 session，需要先提供 SSO 閘門的 Cookie；"
                                "與帳號或密碼對錯無關。" + COOKIE_HOWTO + "。")
@@ -1749,9 +1791,18 @@ def login_cookie(auth, gate="", track=True):
             raise M2KError(f"webmail 登入被拒（HTTP {resp.status_code}）：多半是這台伺服器的來源 IP "
                            "或存取規則被擋，不是密碼錯。")
         if track:
-            record_auth_failure(user, pwd, via="weblogin")
-        raise M2KError(f"webmail 登入沒拿到 session（HTTP {resp.status_code}；"
-                       "帳號或應用程式專用密碼可能不對）。")
+            # 共用閘門是別人的 SSO 身分：webmail 若把 session 綁在閘門身分上，這裡的「沒拿到 key」
+            # 可能與密碼無關，計入會連 CalDAV 一起擋這個人 15 分鐘，所以只放掉試探名額
+            if shared:
+                release_probe(user, pwd)
+            else:
+                record_auth_failure(user, pwd, via="weblogin")
+        e = M2KError(f"webmail 登入沒拿到 session（HTTP {resp.status_code}；"
+                     "帳號或應用程式專用密碼可能不對" + ("；此部署使用共用 SSO 閘門通行證，"
+                                           "確定密碼正確仍失敗請通知管理者" if shared else "") + "）。")
+        if shared:
+            e.retry_after = _SHARED_FAIL_TTL
+        raise e
     if track:
         record_auth_ok(user, pwd)
     return f"{gate}; key={key}" if gate else f"key={key}"
@@ -1782,7 +1833,7 @@ def session_cookie(auth, force=False, gate="", track=True):
                 if len(_login_fail_cache) > 1000:
                     for old in [x for x, (_m, t) in _login_fail_cache.items() if t <= now]:
                         del _login_fail_cache[old]
-                _login_fail_cache[key] = (str(err), now + _LOGIN_FAIL_TTL)
+                _login_fail_cache[key] = (str(err), now + getattr(err, "retry_after", _LOGIN_FAIL_TTL))
         raise
     with _session_lock:
         _session_cache[key] = (ck, now + _SESSION_TTL)

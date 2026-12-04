@@ -136,6 +136,17 @@ session，換到的 cookie 只在記憶體快取（預設 10 分鐘）、不落�
 - OAuth：連接時在登入頁貼上。部署端設環境變數 `M2K_REQUIRE_COOKIE=1`，這個欄位就改成必填
   （沒貼或貼的沒有 `_oauth2_proxy_*` 會當場退回）；不設則維持選填。
 
+**部署端共用閘門通行證（一般使用者免貼 Cookie）**：管理者把一份已登入瀏覽器的整串 Cookie 存成檔案
+（預設 `/data/gate-cookie`，可用 `M2K_GATE_COOKIE_FILE` 改路徑；只取其中的 `_oauth2_proxy*`），
+所有人沒貼 Cookie 時就用它過閘門。**只共用通行證**：每個人仍用自己的應用程式專用密碼換自己的 `key`，
+查詢與寫入（建立／修改會議）都是本人身分；自己貼的閘門 cookie 優先於共用的。檔案一更新就生效、不必重啟；
+通行證失效時使用者會看到「請通知管理者更新」，日誌出現 `m2k-shared-gate-rejected`（檔案讀不了或沒有閘門 cookie 則是
+`m2k-shared-gate-unreadable`／`m2k-shared-gate-unusable`）。共用通行證只給 OAuth 登入與本機 stdio 的呼叫；
+HTTP（Basic）模式不套用——那裡任何人都能帶假帳密，套用的話等於讓陌生人借管理者的 SSO session 向 webmail 試密碼。
+更新檔案請「寫新檔再 `mv` 蓋過去」或直接覆寫皆可（以 mtime、大小、inode 判斷變動）。
+有共用檔時 `M2K_REQUIRE_COOKIE` 不生效，登入頁改成選填。通行證是管理者的 SSO session，等同其閘門身分：
+檔案權限請設 600、只讓容器使用者讀取。
+
 沒有閘門的環境，或要用別的登入身分、手動覆蓋時，也可只貼 `key` cookie
 （DevTools → Application → Cookies → mail.gss.com.tw → `key`），會原樣使用、不自動重換。
 

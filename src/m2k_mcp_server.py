@@ -127,9 +127,21 @@ def _explicit_cookie(ctx):
     return os.environ.get("M2K_COOKIE", "")
 
 
+def _may_use_shared_gate(ctx) -> bool:
+    """部署端共用的閘門通行證只給「已通過 OAuth 登入」或本機 stdio 的呼叫。HTTP Basic 模式任何人
+    都能帶一組亂打的帳密進來，若也套用共用通行證，這台伺服器就會用管理者的 SSO session 與同一個來源 IP
+    替陌生人向 webmail 試密碼。"""
+    tok = get_access_token()
+    if tok is not None and getattr(tok, "m2k_user", ""):
+        return True
+    return (ctx.headers if ctx else None) is None
+
+
 def _gate(ctx) -> str:
-    """使用者貼的 Cookie 裡的 SSO 閘門 cookie（_oauth2_proxy*）；沒貼或沒有閘門 cookie 回空字串。"""
-    return m2kcal.gate_cookie(_explicit_cookie(ctx))
+    """本次呼叫要用的 SSO 閘門 cookie（_oauth2_proxy*）：使用者自己貼的優先，沒有才用部署端共用的
+    （m2kcal.shared_gate，限 _may_use_shared_gate）；都沒有回空字串。"""
+    own = m2kcal.gate_cookie(_explicit_cookie(ctx))
+    return own or (m2kcal.shared_gate() if _may_use_shared_gate(ctx) else "")
 
 
 _session_fail = threading.local()   # 最近一次自動換 session 失敗的原因，拿不到時如實說明
@@ -141,21 +153,35 @@ def _cookie(ctx, force=False):
     帶著它向 /cgi-bin/login 自動換 key、帶快取；key 過期自動重換，閘門 cookie 只需貼一次。
     自動換失敗（或這個模式拿不到帳密，例如 HTTP 只帶 X-M2K-Cookie）時，若貼的整串裡還有 key，
     退回原樣用——與只貼整串的舊做法一樣；OAuth token 只封閘門部分、沒有 key 可退。
+    沒貼閘門 cookie 時，用部署端共用的閘門 cookie（M2K_GATE_COOKIE_FILE；OAuth／stdio 才有，見
+    _may_use_shared_gate）——每人仍是自己的 key。
     貼的 Cookie 沒有閘門 cookie（直連或舊做法）→ 原樣用，不重換。
     沒貼就單用帳密自動換（沒有閘門的環境）。都拿不到才回空字串，由呼叫端用 _no_session_detail() 明講。
     force=True 強制重換（session 過期時）。"""
     _session_fail.reason = ""
     explicit = _explicit_cookie(ctx)
-    gate = m2kcal.gate_cookie(explicit)
-    if not force and not gate and explicit.strip():
+    own_gate = m2kcal.gate_cookie(explicit)
+    if not force and not own_gate and explicit.strip():
         return explicit
+    gate = _gate(ctx)
     try:
         return m2kcal.session_cookie(_auth(ctx) or m2kcal.creds(), force=force, gate=gate)
     except m2kcal.M2KError as err:
-        if gate and re.search(r"(?:^|;)\s*key=", explicit):
+        if own_gate and re.search(r"(?:^|;)\s*key=", explicit):
             return explicit
-        _session_fail.reason = str(err)
+        _session_fail.reason = str(err)       # 共用通行證失效的說明（找管理者）由 login_cookie 產生
         return ""
+
+
+def _cookie_refresh(ctx, tail="") -> str:
+    """session 過期後強制重換。重換失敗就丟出真正的原因（例如共用閘門失效、請找管理者），
+    不讓呼叫端退回原本那句「Cookie 過期請重貼」——對共用閘門失效的人那是錯的方向。
+    重換拿不到、也沒有原因（例如貼的 Cookie 本來就沒法重換）→ 回空字串，維持呼叫端原行為。"""
+    fresh = _cookie(ctx, force=True)
+    reason = getattr(_session_fail, "reason", "")
+    if not fresh.strip() and reason:
+        raise m2kcal.M2KError(reason + tail)
+    return fresh
 
 
 def _no_session_detail() -> str:
@@ -176,21 +202,27 @@ def _others_schedule(cookie, emails, s, e, ctx=None, fetch=None):
         if k and k not in seen:
             seen.add(k); todo.append(k)
     shown, dropped = todo[:m2kcal.MAX_SCHED_PEOPLE], todo[m2kcal.MAX_SCHED_PEOPLE:]
-    out, relogged = {}, False
+    out, relogged, relog_err = {}, False, None
     for em in shown:
         try:
             out[em] = fetch(cookie, em, s, e)
         except m2kcal.M2KError as err:
             # session 過期且是自動換來的 → 重換一次再試這人
-            if ctx is not None and not relogged and "過期" in str(err):
-                relogged = True
-                fresh = _cookie(ctx, force=True)
-                if fresh.strip() and fresh != cookie:
-                    cookie = fresh
+            if ctx is not None and "過期" in str(err):
+                if not relogged:
+                    relogged = True
                     try:
-                        out[em] = fetch(cookie, em, s, e); continue
+                        fresh = _cookie_refresh(ctx)
                     except m2kcal.M2KError as err2:
-                        err = err2
+                        relog_err, fresh = err2, ""      # 重換失敗的真正原因，之後同樣過期的人都顯示它
+                    if fresh.strip() and fresh != cookie:
+                        cookie = fresh
+                        try:
+                            out[em] = fetch(cookie, em, s, e); continue
+                        except m2kcal.M2KError as err2:
+                            err = err2
+                if relog_err:
+                    err = relog_err
             out[em] = err
     return out, dropped
 
@@ -291,7 +323,7 @@ def _calsrv(ctx, me: str) -> "m2knative.Calsrv":
     cookie = _cookie(ctx).strip()
     if not cookie:
         raise m2kcal.M2KError("寫入行事曆需要 webmail session。\n" + _no_session_detail())
-    return m2knative.Calsrv(cookie, refresh=lambda: _cookie(ctx, force=True), me=me)
+    return m2knative.Calsrv(cookie, refresh=lambda: _cookie_refresh(ctx, "這次沒有寫入行事曆。"), me=me)
 
 
 def _caldav_start(ics_info: dict):
@@ -1309,7 +1341,7 @@ def _public_calendars(ctx):
     except m2kcal.M2KError as err:
         if ctx is None or "過期" not in str(err):
             raise
-        fresh = _cookie(ctx, force=True).strip()
+        fresh = _cookie_refresh(ctx).strip()
         if not fresh or fresh == cookie:
             raise
         return fresh, m2kcal.public_calendars(fresh)

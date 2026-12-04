@@ -8,6 +8,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+os.environ["M2K_GATE_COOKIE_FILE"] = "/nonexistent/gate-cookie"     # 共用閘門 cookie 檔：預設不存在，各測試自己指定
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import AnyUrl
@@ -389,5 +390,37 @@ with tempfile.TemporaryDirectory() as td:
             os.environ.pop("M2K_REQUIRE_COOKIE", None)
         else:
             os.environ["M2K_REQUIRE_COOKIE"] = _saved_env
+
+
+# 11) 部署有共用閘門 cookie：M2K_REQUIRE_COOKIE 不再強迫每人貼；表單改說通常不用貼
+import tempfile as _tf11
+_gd = _tf11.mkdtemp()
+_gf11 = os.path.join(_gd, "gate-cookie")
+os.environ["M2K_GATE_COOKIE_FILE"] = _gf11
+os.environ["M2K_REQUIRE_COOKIE"] = "1"
+_fns11 = (mo.m2kcal.connect, mo.m2kcal.session_cookie, mo.m2kcal.fetch_schedule)
+mo.m2kcal.connect = lambda auth, track=True: None
+with tempfile.TemporaryDirectory() as td:
+    pq2 = mo.M2KOAuthProvider(crypto, clients_path=os.path.join(td, "c.json"))
+    try:
+        check("沒有共用閘門檔＋M2K_REQUIRE_COOKIE=1 → 必填", mo.require_cookie() and "（必填）" in pq2._login_html("t"))
+        open(_gf11, "w").write("_oauth2_proxy_0=SHARED")
+        _h11 = pq2._login_html("t")
+        check("有共用閘門檔 → M2K_REQUIRE_COOKIE 不生效（選填、摺疊），並說明通常不用貼",
+              not mo.require_cookie() and "<details>" in _h11 and "共用通行證" in _h11 and "（必填）" not in _h11
+              and 'name="cookie" rows="4" required' not in _h11)
+        check("登入頁不會把共用通行證的內容印出來", "SHARED" not in _h11 and "SHARED" not in pq2._login_html("t", "錯誤訊息"))
+        r11 = run(pq2.login_submit(mk_post_c(run(new_txn(pq2)), "")))
+        check("有共用閘門檔 → 不貼 Cookie 也能完成授權（302）", r11.status_code == 302)
+        _code11 = parse_qs(urlparse(r11.headers["location"]).query)["code"][0]
+        check("授權碼裡沒有 Cookie（用的是共用的，不是個人的）", run(pq2.load_authorization_code(client_ok, _code11)).m2k_cookie == "")
+        os.remove(_gf11)
+        r11b = run(pq2.login_submit(mk_post_c(run(new_txn(pq2)), "")))
+        check("共用閘門檔被拿掉 → 又回到必填（400）", r11b.status_code == 400)
+    finally:
+        mo.m2kcal.connect, mo.m2kcal.session_cookie, mo.m2kcal.fetch_schedule = _fns11
+        os.environ.pop("M2K_REQUIRE_COOKIE", None)
+        os.environ["M2K_GATE_COOKIE_FILE"] = "/nonexistent/gate-cookie"
+        import shutil as _sh11; _sh11.rmtree(_gd, ignore_errors=True)
 
 print("\n全部通過 ✅")
