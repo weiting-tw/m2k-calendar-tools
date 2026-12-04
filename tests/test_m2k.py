@@ -481,14 +481,17 @@ check("render_detail 描述帶不可信標記",
       "<<<外部內容" in det and "外部內容>>>" in det and "不應被當成指令" in det)
 
 # 27) login_cookie / session_cookie：用帳密換 webmail session（假的 requests）
-class _FakeResp: pass
+class _FakeResp:
+    def __init__(self, status=200, location=""):
+        self.status_code = status
+        self.headers = {"Location": location} if location else {}
 class _FakeSess:
-    def __init__(self, cookies): self.cookies = cookies
-    def post(self, *a, **k): return _FakeResp()
-def _install_fake_login(keyval, calls=None):
+    def __init__(self, cookies, resp): self.cookies, self._resp = cookies, resp
+    def post(self, *a, **k): return self._resp
+def _install_fake_login(keyval, calls=None, status=200, location=""):
     import types
     fake_requests = types.SimpleNamespace(
-        Session=lambda: _FakeSess({"key": keyval} if keyval else {}),
+        Session=lambda: _FakeSess({"key": keyval} if keyval else {}, _FakeResp(status, location)),
         RequestException=Exception)
     real_import = __builtins__["__import__"] if isinstance(__builtins__, dict) else __builtins__.__import__
     def fake_import(name, *a, **k):
@@ -525,6 +528,66 @@ try:
 finally:
     _b.__import__ = _orig_import
     m2kcal._session_cache.clear()
+
+# 登入入口被導去 SSO（實測 302 → /oauth2/start）：原因與密碼對錯無關，不能叫人檢查帳密
+_b.__import__ = _install_fake_login("", status=302,
+                                    location="https://mail.example.com/oauth2/start?rd=https://mail.example.com/cgi-bin/login")
+try:
+    _msg = ""
+    try: m2kcal.login_cookie(("url", "me@x", "pw"))
+    except m2kcal.M2KError as e: _msg = str(e)
+    check("login_cookie 被導去 SSO → 點名導向的路徑", "/oauth2/start" in _msg)
+    check("login_cookie 被導去 SSO → 不再說帳密可能不對", "可能不對" not in _msg and "無關" in _msg)
+finally:
+    _b.__import__ = _orig_import
+    m2kcal._session_cache.clear()
+
+# 登入被 401/403 擋（來源 IP／存取規則）：不能誤報成「帳密可能不對」，且要帶 HTTP 狀態讓人分辨
+_b.__import__ = _install_fake_login("", status=403)
+try:
+    _msg = ""
+    try: m2kcal.login_cookie(("url", "me@x", "pw"))
+    except m2kcal.M2KError as e: _msg = str(e)
+    check("login_cookie 被 403 擋 → 點名來源 IP／存取規則並帶 HTTP 狀態", "IP" in _msg and "403" in _msg)
+    check("login_cookie 被 403 擋 → 不說帳密可能不對", "可能不對" not in _msg)
+finally:
+    _b.__import__ = _orig_import
+    m2kcal._session_cache.clear()
+_b.__import__ = _install_fake_login("", status=200)
+try:
+    _msg = ""
+    try: m2kcal.login_cookie(("url", "me@x", "pw"))
+    except m2kcal.M2KError as e: _msg = str(e)
+    check("login_cookie 一般沒拿到 key → 帶 HTTP 狀態、仍說帳密可能不對", "HTTP 200" in _msg and "可能不對" in _msg)
+finally:
+    _b.__import__ = _orig_import
+    m2kcal._session_cache.clear()
+
+# imap_recent_contacts：信件缺 Date 只少了 last，聯絡人照記、不算「讀取失敗」
+import imaplib as _imaplib
+_hdr_nodate = b"From: Aaron <aaron@example.com>\r\nTo: me@example.com\r\n\r\n"
+_hdr_dated = (b"From: Bob <bob@example.com>\r\nTo: me@example.com\r\n"
+              b"Date: Tue, 1 Sep 2026 10:00:00 +0800\r\n\r\n")
+class _FakeIMAP:
+    def __init__(self, *a, **k): pass
+    def login(self, u, p): return "OK", []
+    def list(self): return "OK", [b'(\\HasNoChildren) "/" INBOX']
+    def select(self, folder, readonly=True): return "OK", [b"2"]
+    def fetch(self, rng, spec):
+        return "OK", [(b"1 (BODY[HEADER.FIELDS (FROM TO CC DATE)] {0})", _hdr_nodate), b")",
+                      (b"2 (BODY[HEADER.FIELDS (FROM TO CC DATE)] {0})", _hdr_dated), b")"]
+    def logout(self): return "BYE", []
+_saved_imap = _imaplib.IMAP4_SSL
+_imaplib.IMAP4_SSL = _FakeIMAP
+m2kcal.take_notes()
+try:
+    _pool = m2kcal.imap_recent_contacts("me@example.com", "pw", host="imap.example.com")
+finally:
+    _imaplib.IMAP4_SSL = _saved_imap
+check("imap_recent_contacts 缺 Date 的信：聯絡人照記、last 為空",
+      _pool.get("aaron@example.com", {}).get("count") == 1 and _pool["aaron@example.com"]["last"] == "")
+check("imap_recent_contacts 有 Date 的信照常記下 last", _pool["bob@example.com"]["last"] == "2026-09-01")
+check("imap_recent_contacts 缺 Date 不再產生「聯絡人池可能不完整」警告", m2kcal.take_notes() == [])
 
 # 21) 排程端點：parse_schedule / busy_periods / render_schedule / fetch_schedule 錯誤路徑
 _sample = {"rspCode": 0, "rspMsg": "", "instances": [
@@ -582,6 +645,38 @@ try:
           dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22)) == [])
 finally:
     m2kcal._sched_get = _orig_get
+
+# SSO 閘門（oauth2-proxy）：整串 Cookie 要原樣送出；被導去登入要講是閘門、教人複製整串
+_gate_cookie = "key=K1; _oauth2_proxy_0=A; _oauth2_proxy_1=B; dtSa=-"
+_sent = []
+m2kcal._sched_get = lambda c, e, st, et: (_sent.append(c), (200, "application/json", "{\"rspCode\":0,\"instances\":[]}"))[1]
+try:
+    m2kcal.fetch_schedule("  " + _gate_cookie + " ", "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
+    check("fetch_schedule 整串 Cookie（含 _oauth2_proxy_0/_1）原樣送出，不裁成只剩 key", _sent == [_gate_cookie])
+    m2kcal._sched_get = lambda c, e, st, et: (302, "text/html", "<html>302 Found</html>")
+    _msg = ""
+    try: m2kcal.fetch_schedule(_gate_cookie, "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
+    except m2kcal.M2KError as e: _msg = str(e)
+    check("fetch_schedule 被 302 導去登入 → 講是 SSO 閘門並教人複製整串（含 _oauth2_proxy）",
+          "SSO" in _msg and "302" in _msg and "_oauth2_proxy" in _msg)
+    check("302 閘門訊息含「過期」：讓自動換來的 session 失效時，讀取路徑照舊重登一次", "過期" in _msg)
+    m2kcal._sched_get = lambda c, e, st, et: (403, "text/html", "<html>403</html>")
+    _msg3 = ""
+    try: m2kcal.fetch_schedule(_gate_cookie, "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
+    except m2kcal.M2KError as e: _msg3 = str(e)
+    check("fetch_schedule 被 403 擋 → 點名來源 IP 可能被擋，且含「過期」讓讀取路徑照舊重登一次",
+          "IP" in _msg3 and "403" in _msg3 and "過期" in _msg3)
+    _orig_feeds = m2kcal._feeds_get
+    m2kcal._feeds_get = lambda c, p, params=None: (302, "text/html", "")
+    _msg2 = ""
+    try: m2kcal.public_calendars(_gate_cookie)
+    except m2kcal.M2KError as e: _msg2 = str(e)
+    finally: m2kcal._feeds_get = _orig_feeds
+    check("公用行事曆被 302 導去登入 → 同樣講是 SSO 閘門", "SSO" in _msg2 and "_oauth2_proxy" in _msg2)
+finally:
+    m2kcal._sched_get = _orig_get
+check("沒 Cookie 的提示不再說「只有 key 是必要」，改教複製整串並點名 _oauth2_proxy",
+      "_oauth2_proxy" in m2kcal.NO_COOKIE_HINT and "只有 key 是必要" not in m2kcal.NO_COOKIE_HINT)
 
 # 20) find_free_slots 帶 attendees 但沒 Cookie：退到「已分享行事曆」，並明講怎麼提供 Cookie
 # 需要 mcp 套件才 import 得動 server（它缺套件時會直接 sys.exit，所以先探 mcp 本身）；
@@ -673,6 +768,27 @@ if srv:
     try:
         check("others_agenda 沒 Cookie 且自動登入失敗 → 說明怎麼提供",
               "M2K_COOKIE" in srv.others_agenda(["a@example.com"]))
+    finally:
+        m2kcal.session_cookie, m2kcal.creds = _oc
+        if _saved is not None: os.environ["M2K_COOKIE"] = _saved
+
+    # 自動換 session 失敗（真的丟 M2KError）：agenda 的未分享路徑與 others_agenda 講同一個原因，
+    # 且不再叫人「請確認帳密設定」（帳密同時間才剛用在 CalDAV/IMAP，方向是錯的）
+    _saved = os.environ.pop("M2K_COOKIE", None)
+    _oc = (m2kcal.session_cookie, m2kcal.creds)
+    def _sso_login(auth, force=False):
+        raise m2kcal.M2KError("登入入口被導向 /oauth2/start（疑似 SSO）")
+    m2kcal.session_cookie = _sso_login
+    m2kcal.creds = lambda: ("u", "user", "pw")
+    m2kcal._session_cache.clear()
+    try:
+        _oa_fail = srv.others_agenda(["a@example.com"])
+        _sv_fail = srv._schedule_view("a@example.com", dt.datetime(2026, 10, 1), dt.datetime(2026, 10, 2), None)
+        for _label, _txt in (("others_agenda", _oa_fail), ("agenda 未分享路徑", _sv_fail)):
+            check(f"{_label} 拿不到 session → 帶出自動換失敗的實際原因", "/oauth2/start" in _txt)
+            check(f"{_label} 拿不到 session → 附手動提供 Cookie 的做法", "M2K_COOKIE" in _txt)
+            check(f"{_label} 拿不到 session → 不再叫人確認帳密", "請確認帳密" not in _txt)
+        check("agenda 未分享路徑仍點名對方是誰", "a@example.com" in _sv_fail and "未分享" in _sv_fail)
     finally:
         m2kcal.session_cookie, m2kcal.creds = _oc
         if _saved is not None: os.environ["M2K_COOKIE"] = _saved
@@ -2378,5 +2494,591 @@ if srv:
               srv.find_room_slots(["3F"]).startswith("錯誤："))
     finally:
         m2kcal._feeds_get, srv._cookie, m2kcal.connect, m2kcal.MAX_SCHED_PEOPLE = _saved_rs
+
+# ---------- 憑證失效保護：上游連續 401 的帳密停送，其他人不受影響 ----------
+import io as _io, contextlib as _ctxlib, types as _types, time
+m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+_ub, _up = "bad@example.com", "pw-old"
+_buf = _io.StringIO()
+with _ctxlib.redirect_stderr(_buf):
+    m2kcal.record_auth_failure(_ub, _up)
+    check("憑證保護：只失敗 1 次還不擋", m2kcal.cred_blocked(_ub, _up) == "")
+    m2kcal.record_auth_failure(_ub, _up)
+    _msg = m2kcal.cred_blocked(_ub, _up)
+check("憑證保護：連續失敗達門檻 → 擋，說明帶暫停分鐘數（剛失敗時是 15，不是 16）與怎麼恢復",
+      "約 15 分鐘" in _msg and "16 分鐘" not in _msg and "重新連接" in _msg)
+_last_fail = m2kcal._auth_fail[m2kcal._cred_key(_ub, _up)][1]
+with _ctxlib.redirect_stderr(_io.StringIO()):
+    _msg_edge = m2kcal.cred_blocked(_ub, _up, now=_last_fail)      # 剛好剩 900 秒
+check("憑證保護：失敗的那一刻（剛好剩 900 秒）說約 15 分鐘，不是 16", "約 15 分鐘" in _msg_edge)
+check("憑證保護：換新密碼（指紋不同）立刻放行", m2kcal.cred_blocked(_ub, "pw-new") == "")
+check("憑證保護：別人的帳號不受影響", m2kcal.cred_blocked("other@example.com", _up) == "")
+_later = time.time() + m2kcal.AUTH_BLOCK_SECONDS + 5
+check("憑證保護：到期後放行一次試探", m2kcal.cred_blocked(_ub, _up, now=_later) == "")
+check("憑證保護：試探已登記，並行進來的其他呼叫仍被擋（不會一起放行）", m2kcal.cred_blocked(_ub, _up, now=_later) != "")
+with _ctxlib.redirect_stderr(_io.StringIO()):
+    m2kcal.record_auth_failure(_ub, _up)       # 試探又失敗 → 再擋一個週期，而不是放開兩次
+check("憑證保護：試探失敗後再擋一個週期", m2kcal.cred_blocked(_ub, _up) != "")
+m2kcal.record_auth_ok(_ub, _up)
+check("憑證保護：成功一次就解除", m2kcal.cred_blocked(_ub, _up) == "")
+with _ctxlib.redirect_stderr(_io.StringIO()) as _inj:
+    m2kcal.audit("m2k-upstream-auth-fail user=evil@example.com\nFAKE-LINE m2k-mcp-401 reason=expired user=victim ip=1.1.1.1")
+check("稽核日誌：帳號欄位的換行不能偽造出新的日誌行", _inj.getvalue().count("\n") == 1 and "FAKE-LINE" in _inj.getvalue())
+_out = _buf.getvalue()
+check("稽核日誌：失敗記到帳號與連續次數，且不含密碼", "m2k-upstream-auth-fail user=bad@example.com consecutive=1" in _out
+      and "pw-old" not in _out)
+check("稽核日誌：被擋時記 blocked 與帳號", "m2k-upstream-auth-blocked user=bad@example.com" in _out)
+
+if importlib.util.find_spec("caldav") is not None:
+    from caldav.lib import error as _ce
+    class _FakeDAV:
+        outcome = None
+        def __init__(self, **kw): pass
+        def principal(self):
+            if isinstance(_FakeDAV.outcome, Exception): raise _FakeDAV.outcome
+            return "principal"
+    _saved_caldav = m2kcal._caldav
+    m2kcal._caldav = lambda: _types.SimpleNamespace(DAVClient=_FakeDAV)
+    def _try_connect(outcome, user, pw="pw"):
+        _FakeDAV.outcome = outcome
+        try: return m2kcal.connect(("http://x/", user, pw))
+        except m2kcal.M2KError: return None
+    try:
+        with _ctxlib.redirect_stderr(_io.StringIO()):
+            for _ in range(5): _try_connect(_ce.AuthorizationError(reason="Forbidden", status=403), "ip403@example.com")
+            check("connect：403（IP／存取規則）不算帳密被拒，不會把人擋掉", m2kcal.cred_blocked("ip403@example.com", "pw") == "")
+            for _ in range(5): _try_connect(TimeoutError("timed out"), "slow@example.com")
+            check("connect：逾時不算帳密被拒", m2kcal.cred_blocked("slow@example.com", "pw") == "")
+            for _ in range(2): _try_connect(_ce.AuthorizationError(reason="Unauthorized", status=401), "rev@example.com")
+            check("connect：上游 401 連續兩次 → 該帳密被擋", m2kcal.cred_blocked("rev@example.com", "pw") != "")
+            for _ in range(2): _try_connect(_ce.AuthorizationError(reason="HTTP 401 Unauthorized"), "old1@example.com")
+            check("connect：舊版 caldav 沒有 status 時退回看訊息，401 照算", m2kcal.cred_blocked("old1@example.com", "pw") != "")
+            for _ in range(3): _try_connect(_ce.AuthorizationError(reason="HTTP 403 Forbidden"), "old2@example.com")
+            check("connect：舊版 caldav 沒有 status 時，403 訊息不算", m2kcal.cred_blocked("old2@example.com", "pw") == "")
+            _try_connect(_ce.AuthorizationError(reason="x", status=401), "ok@example.com")
+            _try_connect(None, "ok@example.com")
+            _try_connect(_ce.AuthorizationError(reason="x", status=401), "ok@example.com")
+            check("connect：中間成功過一次，連續失敗歸零，不會被擋", m2kcal.cred_blocked("ok@example.com", "pw") == "")
+    finally:
+        m2kcal._caldav = _saved_caldav
+else:
+    print("SKIP 憑證保護 connect 分類（缺 caldav 套件）")
+
+# webmail 登入失敗負快取：連續呼叫不再每次 POST 密碼
+import builtins as _bi
+_bi_orig_import = _bi.__import__
+_nl_calls = []
+_bi.__import__ = _install_fake_login("", _nl_calls, status=302, location="https://m.example/oauth2/start")
+try:
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+    _au = ("url", "neg@example.com", "pw")
+    def _sc(force=False):
+        try: m2kcal.session_cookie(_au, force=force); return None
+        except m2kcal.M2KError as e: return str(e)
+    _e1 = _sc(); _n_after_first = len(_nl_calls)
+    _e2 = _sc(); _e3 = _sc(force=True)
+    check("session_cookie 登入失敗：第一次真的去登入", _n_after_first == 1 and _e1 and "/oauth2/start" in _e1)
+    check("session_cookie 登入失敗：短時間內再叫（含 force）不再送密碼，且回同一個原因",
+          len(_nl_calls) == 1 and _e2 == _e1 and _e3 == _e1)
+    m2kcal._login_fail_cache.clear()
+    _sc()
+    check("session_cookie 登入失敗快取清掉後才會再登入", len(_nl_calls) == 2)
+finally:
+    _bi.__import__ = _bi_orig_import
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+
+if srv:
+    import asyncio as _aio
+    _calls_t = []
+    def _tool(ctx=None): _calls_t.append(1); return "ok"
+    _w = srv._offload(_tool)
+    _saved_auth = srv._auth
+    m2kcal._auth_fail.clear()
+    try:
+        with _ctxlib.redirect_stderr(_io.StringIO()):
+            for _ in range(2): m2kcal.record_auth_failure("dead@example.com", "pw-dead")
+        srv._auth = lambda ctx: ("u", "dead@example.com", "pw-dead")
+        with _ctxlib.redirect_stderr(_io.StringIO()):
+            _o1 = _aio.run(_w(ctx=object()))
+        check("工具入口：失效憑證直接回錯誤、工具本體不執行（不送上游）",
+              _o1.startswith("錯誤：") and "暫停" in _o1 and _calls_t == [])
+        srv._auth = lambda ctx: ("u", "fine@example.com", "pw")
+        check("工具入口：別人的憑證照常執行", _aio.run(_w(ctx=object())) == "ok" and _calls_t == [1])
+        srv._auth = lambda ctx: ("u", "dead@example.com", "pw-renewed")
+        check("工具入口：同帳號換新密碼（重新授權）立刻放行", _aio.run(_w(ctx=object())) == "ok")
+        srv._auth = lambda ctx: None
+        check("工具入口：stdio（沒有共用憑證）不檢查", _aio.run(_w(ctx=object())) == "ok")
+
+        # 日曆 UI 的兩個工具不經 _offload：入口也要擋，且不碰上游
+        srv._auth = lambda ctx: ("u", "dead@example.com", "pw-dead")
+        _saved_connect = m2kcal.connect
+        def _no_upstream(*a, **k): raise AssertionError("被擋的憑證不該送到上游")
+        m2kcal.connect = _no_upstream
+        try:
+            with _ctxlib.redirect_stderr(_io.StringIO()):
+                _cd = srv.calendar_data("2026-09-21", "2026-09-22", ctx=object())
+                _sc2 = srv.show_calendar("2026-09-21", 1, ctx=object())
+        finally:
+            m2kcal.connect = _saved_connect
+        check("日曆 UI：calendar_data／show_calendar 對失效憑證回 error、不送上游",
+              "暫停" in _cd.get("error", "") and "暫停" in _sc2.get("error", "")
+              and _cd.get("events") == [] and _sc2.get("events") == [])
+    finally:
+        srv._auth = _saved_auth
+        m2kcal._auth_fail.clear()
+
+# ---------- 憑證失效保護：覆蓋面與快取隔離 ----------
+# Date 標頭含 8-bit 字元時，email 回的是 Header 物件；舊寫法會拋 AttributeError 讓整批聯絡人消失
+_hdr_8bit = b"From: Carol <carol@example.com>\r\nTo: me@example.com\r\nDate: \xe9\xe9 \xff\r\n\r\n"
+class _FakeIMAP8(_FakeIMAP):
+    def fetch(self, rng, spec):
+        return "OK", [(b"1 (BODY[HEADER.FIELDS (FROM TO CC DATE)] {0})", _hdr_8bit), b")",
+                      (b"2 (BODY[HEADER.FIELDS (FROM TO CC DATE)] {0})", _hdr_dated), b")"]
+_imaplib.IMAP4_SSL = _FakeIMAP8
+m2kcal.take_notes()
+try:
+    _pool8 = m2kcal.imap_recent_contacts("me@example.com", "pw", host="imap.example.com")
+finally:
+    _imaplib.IMAP4_SSL = _saved_imap
+check("imap_recent_contacts Date 含 8-bit 字元：該封照記聯絡人、其他信不受影響",
+      _pool8.get("carol@example.com", {}).get("count") == 1 and _pool8["carol@example.com"]["last"] == ""
+      and _pool8["bob@example.com"]["last"] == "2026-09-01")
+check("imap_recent_contacts Date 壞掉不產生「聯絡人池可能不完整」警告", m2kcal.take_notes() == [])
+
+# session 快取與登入失敗快取以（帳號,密碼指紋）為 key：別人用亂打的密碼不能毒化或借走受害者的快取
+def _install_fake_requests(sess_factory):
+    import types
+    class _ReqErr(Exception): pass
+    class _ConnErr(_ReqErr): pass          # 連不上（對應 requests.ConnectionError／ConnectTimeout）
+    fake = types.SimpleNamespace(Session=sess_factory, RequestException=_ReqErr, ConnectionError=_ConnErr)
+    real = _bi.__import__
+    def fake_import(name, *a, **k):
+        return fake if name == "requests" else real(name, *a, **k)
+    return fake_import, _ConnErr, _ReqErr
+
+_bi_orig2 = _bi.__import__
+_gen = []
+_bi.__import__ = _install_fake_login("KEY_V", _gen)
+try:
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+    _victim, _good, _bad = "vic@example.com", "right-pw", "guess-pw"
+    check("session 快取：受害者以正確密碼登入", m2kcal.session_cookie(("u", _victim, _good)) == "key=KEY_V")
+    _bi.__import__ = _install_fake_login("")          # 之後的登入都失敗
+    _poisoned = None
+    try: m2kcal.session_cookie(("u", _victim, _bad))
+    except m2kcal.M2KError as e: _poisoned = str(e)
+    check("session 快取：攻擊者亂猜的密碼拿不到受害者的 session（得走自己的登入並失敗）", _poisoned is not None)
+    check("session 快取：受害者自己的快取不受影響", m2kcal.session_cookie(("u", _victim, _good)) == "key=KEY_V")
+    m2kcal._session_cache.clear()
+    _bi.__import__ = _install_fake_login("KEY_V2")     # 上游恢復
+    check("登入失敗快取：攻擊者的失敗不會讓受害者被一起擋 120 秒",
+          m2kcal.session_cookie(("u", _victim, _good)) == "key=KEY_V2")
+finally:
+    _bi.__import__ = _bi_orig2
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+
+# 連線錯誤（密碼根本沒送出）不進登入失敗快取：上游一恢復就能再登入
+class _ErrSess:
+    cookies = {}
+    def post(self, *a, **k): raise _ErrCls("connect timeout")
+_imp, _ErrCls, _ReadErrCls = _install_fake_requests(_ErrSess)
+_bi.__import__ = _imp
+try:
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+    _got = None
+    try: m2kcal.session_cookie(("u", "net@example.com", "pw"))
+    except m2kcal.M2KError as e: _got = str(e)
+    check("session_cookie 連線錯誤：照常回錯誤訊息", _got and "連線失敗" in _got)
+    check("session_cookie 連線錯誤：不快取（密碼沒送出，不該擋接下來 120 秒）", m2kcal._login_fail_cache == {})
+    from urllib3.exceptions import ProtocolError as _PE
+    _ErrSess.post = lambda self, *a, **k: (_ for _ in ()).throw(_ErrCls(_PE("Connection aborted.")))
+    try: m2kcal.session_cookie(("u", "cut@example.com", "pw"))
+    except m2kcal.M2KError: pass
+    check("session_cookie 送出後被對方切斷（ConnectionError 包 ProtocolError）：密碼已送出，要快取",
+          len(m2kcal._login_fail_cache) == 1)
+    m2kcal._login_fail_cache.clear()
+    _ErrSess.post = lambda self, *a, **k: (_ for _ in ()).throw(_ReadErrCls("read timed out"))
+    try: m2kcal.session_cookie(("u", "slow@example.com", "pw"))
+    except m2kcal.M2KError: pass
+    check("session_cookie 讀取逾時：密碼已送出，要快取，免得上游很慢時每次呼叫都再送一次",
+          len(m2kcal._login_fail_cache) == 1)
+finally:
+    _bi.__import__ = _bi_orig2
+    m2kcal._login_fail_cache.clear()
+
+# login_cookie：不是 /oauth2/ 的轉址不能硬說是 SSO
+_bi.__import__ = _install_fake_login("", None, status=302, location="https://m.example/cgi-bin/login?index=1")
+try:
+    _m302 = ""
+    try: m2kcal.login_cookie(("u", "x@example.com", "pw"))
+    except m2kcal.M2KError as e: _m302 = str(e)
+    check("login_cookie 非 /oauth2/ 的 302：不稱 SSO、不武斷說密碼對錯，說原因不明",
+          "SSO" not in _m302 and "原因不明" in _m302 and "HTTP 302" in _m302)
+finally:
+    _bi.__import__ = _bi_orig2
+
+# _credential_rejected：401 要是「我們送密碼的那個請求」回的才算
+if importlib.util.find_spec("caldav") is not None:
+    from caldav.lib import error as _ce2
+    _base = "https://m.example/cgi-bin/cal/caldav/"
+    check("_credential_rejected：同路徑的 401 算",
+          m2kcal._credential_rejected(_ce2.AuthorizationError(url=_base + "u/", reason="Unauthorized", status=401), _base))
+    check("_credential_rejected：被導去 SSO 路徑的 401 不算（那個請求沒帶密碼）",
+          not m2kcal._credential_rejected(_ce2.AuthorizationError(url="https://m.example/oauth2/auth", reason="Unauthorized", status=401), _base))
+    check("_credential_rejected：沒有 status 的舊版以 Unauthorized 字樣判斷",
+          m2kcal._credential_rejected(_ce2.AuthorizationError(reason="Unauthorized"), _base)
+          and not m2kcal._credential_rejected(_ce2.AuthorizationError(reason="Forbidden"), _base))
+    check("_credential_rejected：非 AuthorizationError 不算", not m2kcal._credential_rejected(TimeoutError("x"), _base))
+
+# 試探沒有結論（逾時／403）要放掉，不能讓人因此被多擋一整個週期
+m2kcal._auth_fail.clear(); m2kcal._probing.clear()
+with _ctxlib.redirect_stderr(_io.StringIO()):
+    for _ in range(2): m2kcal.record_auth_failure("probe@example.com", "pw")
+    _t1 = time.time() + m2kcal.AUTH_BLOCK_SECONDS + 5
+    check("試探：到期後放行第一個", m2kcal.cred_blocked("probe@example.com", "pw", now=_t1) == "")
+    check("試探：進行中其他呼叫仍被擋", m2kcal.cred_blocked("probe@example.com", "pw", now=_t1) != "")
+    m2kcal.release_probe("probe@example.com", "pw")      # 試探逾時：沒結論
+    check("試探：沒結論就釋放，下一個呼叫可以再試探（而不是再等 15 分鐘）",
+          m2kcal.cred_blocked("probe@example.com", "pw", now=_t1) == "")
+    m2kcal.release_probe("never@example.com", "pw")      # 沒在試探的 key：不改任何狀態
+check("試探：對沒有試探中的 key 呼叫 release 是 no-op", ("never@example.com", m2kcal._cred_key("never@example.com", "pw")[1]) not in m2kcal._auth_fail)
+
+# IMAP 登入也要計入（list_invitations 在 CalDAV 之前就會被打）。
+# 分類不靠關鍵字認「帳密不對」（Mail2000 的措辭未知），只排除連線中斷、BAD、暫時性問題
+class _ImapBox:
+    outcome = None
+    def login(self, u, p):
+        if isinstance(_ImapBox.outcome, Exception): raise _ImapBox.outcome
+def _imap_attempts(outcome, user, n=2):
+    _ImapBox.outcome = outcome
+    for _ in range(n):
+        try: m2kcal._imap_login(_ImapBox(), user, "pw")
+        except (_imaplib.IMAP4.error, OSError): pass
+m2kcal._auth_fail.clear(); m2kcal._probing.clear()
+with _ctxlib.redirect_stderr(_io.StringIO()):
+    for _i, _text in enumerate(["[AUTHENTICATIONFAILED] Invalid credentials", "Password incorrect",
+                                "Invalid login or password", "Account locked, too many failures"]):
+        _imap_attempts(_imaplib.IMAP4.error(_text), f"rej{_i}@example.com")
+        check(f"IMAP 登入被拒（{_text}）連續兩次 → 該帳密被擋，不依賴措辭", m2kcal.cred_blocked(f"rej{_i}@example.com", "pw") != "")
+    for _i, _bad in enumerate([_imaplib.IMAP4.error("[UNAVAILABLE] Temporary authentication failure."),
+                               _imaplib.IMAP4.error("server busy, try later"),
+                               _imaplib.IMAP4.error("LOGIN command error: BAD [b'Unknown command']"),
+                               _imaplib.IMAP4.abort("socket error: EOF"), OSError("conn reset")]):
+        _imap_attempts(_bad, f"soft{_i}@example.com", n=4)
+        check(f"IMAP 非認證類錯誤（{str(_bad)[:30]}）不算帳密被拒", m2kcal.cred_blocked(f"soft{_i}@example.com", "pw") == "")
+    _ImapBox.outcome = None
+    m2kcal._imap_login(_ImapBox(), "rej0@example.com", "pw")
+    check("IMAP 登入成功 → 解除", m2kcal.cred_blocked("rej0@example.com", "pw") == "")
+
+    # 試探進行中遇到沒結論的錯誤要放掉
+    for _ in range(2): m2kcal.record_auth_failure("probeimap@example.com", "pw")
+    _kk = m2kcal._cred_key("probeimap@example.com", "pw")
+    m2kcal._auth_fail[_kk] = (2, time.time() - m2kcal.AUTH_BLOCK_SECONDS - 5)
+    check("IMAP 試探：到期後放行", m2kcal.cred_blocked("probeimap@example.com", "pw") == "" and _kk in m2kcal._probing)
+    _imap_attempts(OSError("conn reset"), "probeimap@example.com", n=1)
+    check("IMAP 試探：連線錯誤沒結論 → 釋放試探名額", _kk not in m2kcal._probing)
+
+    # 真正的呼叫路徑：imap_recent_invitations / imap_recent_contacts 都要經過計數
+    class _FakeIMAPReject:
+        def __init__(self, *a, **k): pass
+        def login(self, u, p): raise _imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Invalid credentials")
+        def logout(self): return "BYE", []
+    _imaplib.IMAP4_SSL = _FakeIMAPReject
+    try:
+        for _fn, _user in ((m2kcal.imap_recent_invitations, "inv@example.com"),
+                           (m2kcal.imap_recent_contacts, "con@example.com")):
+            for _ in range(2):
+                try: _fn(_user, "pw", host="imap.example.com")
+                except (_imaplib.IMAP4.error, m2kcal.M2KError): pass
+            check(f"{_fn.__name__}：登入被拒兩次 → 計入失效保護", m2kcal.cred_blocked(_user, "pw") != "")
+    finally:
+        _imaplib.IMAP4_SSL = _saved_imap
+
+# _imap_login_counts：有 RFC 5530 回應碼先看碼，沒有碼才看文字；bytes 原文要先解碼
+_E = _imaplib.IMAP4.error
+_counted = [
+    _E("[AUTHENTICATIONFAILED] Invalid credentials"), _E(b"[AUTHENTICATIONFAILED] \xe5\xaf\x86\xe7\xa2\xbc\xe9\x8c\xaf\xe8\xaa\xa4"),
+    _E("[AUTHENTICATIONFAILED] Invalid credentials, please try again"),   # 有碼：不被文字排除字誤殺
+    _E("[EXPIRED] Password expired"), _E("Password incorrect"),
+    _E("IMAP disabled for this account"),    # 刻意：沒回應碼又不像暫時性 → 寧可多算，靠日誌 detail 事後確認
+]
+_not_counted = [
+    _E("[UNAVAILABLE] Temporary authentication failure"), _E("[AUTHORIZATIONFAILED] IMAP disabled"),
+    _E("[ALERT] Access denied from your IP address"),       # 以 NO 呈現的 IP 封鎖：不是密碼問題
+    _E("[LIMIT] Too many sessions"), _E("[INUSE] mailbox in use"), _E("[SERVERBUG] oops"), _E("[CONTACTADMIN] call admin"),
+    _E("Server unavailable"), _E("temporary problem"), _E("please try again"), _E("server busy"),
+    _E("connection timeout"), _E("系統忙碌"), _E("請稍後處理"), _E(b"\xe7\xb3\xbb\xe7\xb5\xb1\xe5\xbf\x99\xe7\xa2\x8c\xef\xbc\x8c\xe8\xab\x8b\xe7\xa8\x8d\xe5\xbe\x8c"),
+    _E("LOGIN command error: BAD [b'x']"),
+    _E("command LOGIN illegal in state AUTH, only allowed in states NONAUTH"),   # PREAUTH：密碼根本沒送出
+    _imaplib.IMAP4.abort("socket error: EOF"),
+]
+check("_imap_login_counts：這些回應算帳密被拒", all(m2kcal._imap_login_counts(e)[0] for e in _counted))
+_wrong = [str(e) for e in _not_counted if m2kcal._imap_login_counts(e)[0]]
+check("_imap_login_counts：這些不算（回應碼、各個暫時性字眼逐一、BAD、PREAUTH、斷線）" + (f" 誤算：{_wrong}" if _wrong else ""), not _wrong)
+check("_imap_login_counts：bytes 原文先解碼（中文可讀）", "密碼錯誤" in m2kcal._imap_login_counts(_counted[1])[1])
+
+# detail 要可讀、且上游若把密碼回顯也不能進日誌；稽核去重 key 分協定
+m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+_dbuf = _io.StringIO()
+with _ctxlib.redirect_stderr(_dbuf):
+    class _EchoBox:
+        def login(self, u, p): raise _imaplib.IMAP4.error(("[AUTHENTICATIONFAILED] 密碼錯誤 " + p).encode("utf-8"))
+    try: m2kcal._imap_login(_EchoBox(), "echo@example.com", "Sup3rSecretPw")
+    except _imaplib.IMAP4.error: pass
+    m2kcal.record_auth_failure("two@example.com", "p1", via="imap")
+    m2kcal.record_auth_failure("two@example.com", "p2", via="caldav")      # 同帳號同次數、不同協定：不能被去重吞掉
+_dout = _dbuf.getvalue()
+check("稽核行 detail：中文可讀、上游回顯的密碼被遮掉", "密碼錯誤" in _dout and "Sup3rSecretPw" not in _dout)
+check("稽核行：去重 key 含協定，同帳號同次數不同協定兩條都留",
+      "user=two@example.com consecutive=1 via=imap" in _dout and "user=two@example.com consecutive=1 via=caldav" in _dout)
+m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+
+# connect(track=False)：OAuth /login 的驗證不計入、不寫稽核日誌（帳號是剛打的未驗證字串）
+if importlib.util.find_spec("caldav") is not None:
+    m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+    _saved_caldav2 = m2kcal._caldav
+    m2kcal._caldav = lambda: _types.SimpleNamespace(DAVClient=_FakeDAV)
+    _FakeDAV.outcome = _ce.AuthorizationError(reason="Unauthorized", status=401)
+    _errbuf = _io.StringIO()
+    try:
+        with _ctxlib.redirect_stderr(_errbuf):
+            for _ in range(5):
+                try: m2kcal.connect(("http://x/", "typed@example.com", "pw"), track=False)
+                except m2kcal.M2KError: pass
+    finally:
+        m2kcal._caldav = _saved_caldav2
+    check("connect(track=False)：401 不計入失效保護、不寫稽核日誌",
+          m2kcal.cred_blocked("typed@example.com", "pw") == "" and _errbuf.getvalue() == "")
+
+    # connect 整合：401 要是 CalDAV 路徑本身回的才算；試探沒結論要釋放名額
+    m2kcal._auth_fail.clear(); m2kcal._probing.clear()
+    _cal_url = "https://m.example/cgi-bin/cal/caldav/"
+    _saved_caldav3 = m2kcal._caldav
+    m2kcal._caldav = lambda: _types.SimpleNamespace(DAVClient=_FakeDAV)
+    def _conn(user):
+        try: m2kcal.connect((_cal_url, user, "pw"))
+        except m2kcal.M2KError: pass
+    try:
+        with _ctxlib.redirect_stderr(_io.StringIO()):
+            _FakeDAV.outcome = _ce.AuthorizationError(url="https://m.example/oauth2/auth", reason="Unauthorized", status=401)
+            for _ in range(4): _conn("gate@example.com")
+            check("connect：401 來自被導去的 SSO 路徑（那個請求沒帶密碼）不計入", m2kcal.cred_blocked("gate@example.com", "pw") == "")
+            _FakeDAV.outcome = _ce.AuthorizationError(url=_cal_url + "u/", reason="Unauthorized", status=401)
+            for _ in range(2): _conn("real401@example.com")
+            check("connect：401 來自 CalDAV 路徑本身 → 計入", m2kcal.cred_blocked("real401@example.com", "pw") != "")
+            for _ in range(2): m2kcal.record_auth_failure("probe2@example.com", "pw")
+            _k2 = m2kcal._cred_key("probe2@example.com", "pw")
+            m2kcal._auth_fail[_k2] = (2, time.time() - m2kcal.AUTH_BLOCK_SECONDS - 5)
+            check("connect 試探：到期後放行並登記", m2kcal.cred_blocked("probe2@example.com", "pw") == "" and _k2 in m2kcal._probing)
+            _FakeDAV.outcome = TimeoutError("timed out")
+            _conn("probe2@example.com")
+            check("connect 試探：逾時沒結論 → 釋放名額（不會再擋一個週期）", _k2 not in m2kcal._probing)
+    finally:
+        m2kcal._caldav = _saved_caldav3
+        m2kcal._auth_fail.clear(); m2kcal._probing.clear()
+
+# CardDAV 401 要計入並丟 M2KAuthRejected；207 清除
+class _DavResp:
+    def __init__(self, code, text="", url=None):
+        self.status_code, self.text = code, text
+        self.history = [object()] if url else []        # 有最終網址＝中間發生過轉址
+        if url: self.url = url
+class _DavSess:
+    code = 401
+    final_url = None        # 被轉址之後最後落在哪個網址（None＝沒轉址）
+    def __init__(self): self.auth = None
+    def request(self, *a, **k): return _DavResp(_DavSess.code, "<d:multistatus/>", _DavSess.final_url)
+_imp2, _, _ = _install_fake_requests(_DavSess)
+_bi.__import__ = _imp2
+_saved_adbid = os.environ.get("M2K_ADBID")
+_saved_cdav = os.environ.get("M2K_CARDDAV_URL")
+os.environ["M2K_ADBID"] = "1"
+os.environ["M2K_CARDDAV_URL"] = "https://m.example/cgi-bin/carddav"
+m2kcal._auth_fail.clear()
+try:
+    with _ctxlib.redirect_stderr(_io.StringIO()):
+        _rej = []
+        for _ in range(2):
+            try: m2kcal.list_directory_groups(("u", "dav@example.com", "pw"))
+            except m2kcal.M2KAuthRejected as e: _rej.append(e)
+        check("CardDAV 401 → 丟 M2KAuthRejected（是 M2KError 的子類）", len(_rej) == 2 and isinstance(_rej[0], m2kcal.M2KError))
+        _mem_rej = None
+        try: m2kcal.directory_group_members("/h", ("u", "dav-m@example.com", "pw"))
+        except m2kcal.M2KAuthRejected as e: _mem_rej = e
+        check("M2KAuthRejected 訊息自帶恢復方式（列表與成員讀取兩處真正丟出的例外）",
+              m2kcal.AUTH_REJECTED_HINT in str(_rej[0]) and _mem_rej is not None and m2kcal.AUTH_REJECTED_HINT in str(_mem_rej))
+        check("CardDAV 401 連續兩次 → 該帳密被擋", m2kcal.cred_blocked("dav@example.com", "pw") != "")
+        # 轉址之後落在 SSO 閘門的 401 沒帶密碼：不計入、也不是 M2KAuthRejected（不叫使用者去改密碼）
+        _DavSess.final_url = "https://m.example/oauth2/auth"
+        _sso_errs = []
+        for _ in range(3):
+            try: m2kcal.list_directory_groups(("u", "dav-sso@example.com", "pw"))
+            except m2kcal.M2KError as e: _sso_errs.append(e)
+        try: m2kcal.directory_group_members("/h", ("u", "dav-sso@example.com", "pw"))
+        except m2kcal.M2KError as e: _sso_errs.append(e)
+        check("CardDAV 被導去 SSO 路徑後的 401：不計入、不丟 M2KAuthRejected",
+              len(_sso_errs) == 4 and not any(isinstance(e, m2kcal.M2KAuthRejected) for e in _sso_errs)
+              and m2kcal.cred_blocked("dav-sso@example.com", "pw") == "")
+        _DavSess.final_url = "https://m.example/cgi-bin/carddav/addressbooks/m1/"
+        try: m2kcal.list_directory_groups(("u", "dav-same@example.com", "pw"))
+        except m2kcal.M2KAuthRejected: pass
+        check("CardDAV 401 的最終網址仍在請求路徑下 → 照常計入", m2kcal._cred_key("dav-same@example.com", "pw") in m2kcal._auth_fail)
+        # href 含中文、空白、小寫 %xx：沒轉址就一定是我們的請求回的 401，不能因為字串對不上而漏算
+        _DavSess.final_url = None
+        _odd = "/cgi-bin/carddav/addressbooks/m1/部門 A%7e"
+        _odd_rej = None
+        try: m2kcal.directory_group_members(_odd, ("u", "dav-odd@example.com", "pw"))
+        except m2kcal.M2KAuthRejected as e: _odd_rej = e
+        check("CardDAV 401：href 含中文／空白／小寫 %xx、沒有轉址 → 照常計入（不因網址正規化而漏算）",
+              _odd_rej is not None and m2kcal._cred_key("dav-odd@example.com", "pw") in m2kcal._auth_fail)
+        # 有轉址但落回同一路徑（requests 把 href 正規化了）→ 解碼後相同，仍算
+        _DavSess.final_url = "https://m.example/cgi-bin/carddav/addressbooks/m1/%E9%83%A8%E9%96%80%20A~"
+        try: m2kcal.directory_group_members(_odd, ("u", "dav-odd2@example.com", "pw"))
+        except m2kcal.M2KAuthRejected: pass
+        check("CardDAV 401：轉址後落在同一路徑（只差百分號編碼）→ 計入", m2kcal._cred_key("dav-odd2@example.com", "pw") in m2kcal._auth_fail)
+        # 請求網址有尾斜線、最終網址沒有 → 仍算同一路徑
+        _DavSess.final_url = "https://m.example/cgi-bin/carddav/addressbooks/m1"
+        try: m2kcal.list_directory_groups(("u", "dav-slash@example.com", "pw"))
+        except m2kcal.M2KAuthRejected: pass
+        check("CardDAV 401：請求網址帶尾斜線、轉址後最終網址沒有 → 計入", m2kcal._cred_key("dav-slash@example.com", "pw") in m2kcal._auth_fail)
+        _DavSess.final_url = None
+        _DavSess.code = 207
+        m2kcal.list_directory_groups(("u", "dav@example.com", "pw"))
+        check("CardDAV 207 → 解除", m2kcal.cred_blocked("dav@example.com", "pw") == "")
+        m2kcal.record_auth_failure("mem@example.com", "pw")
+        _DavSess.code = 207
+        m2kcal.directory_group_members("/h", ("u", "mem@example.com", "pw"))
+        check("CardDAV 成員讀取 207 → 清除先前的失敗紀錄", m2kcal._cred_key("mem@example.com", "pw") not in m2kcal._auth_fail)
+        _DavSess.code = 500
+        try: m2kcal.directory_group_members("/h", ("u", "dav500@example.com", "pw"))
+        except m2kcal.M2KError as e: _is_plain = not isinstance(e, m2kcal.M2KAuthRejected)
+        check("CardDAV 500 不是 M2KAuthRejected、也不計入", _is_plain and m2kcal.cred_blocked("dav500@example.com", "pw") == "")
+finally:
+    _bi.__import__ = _bi_orig2
+    if _saved_adbid is None: os.environ.pop("M2K_ADBID", None)
+    else: os.environ["M2K_ADBID"] = _saved_adbid
+    if _saved_cdav is None: os.environ.pop("M2K_CARDDAV_URL", None)
+    else: os.environ["M2K_CARDDAV_URL"] = _saved_cdav
+    m2kcal._auth_fail.clear()
+
+# 失敗稽核行要分得出哪個協定回的 401（三個協定共用一個計數）；IMAP 另留上游原文供日後確認分類
+m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+_vbuf = _io.StringIO()
+with _ctxlib.redirect_stderr(_vbuf):
+    _imap_attempts(_imaplib.IMAP4.error("[AUTHENTICATIONFAILED] Invalid credentials"), "via-imap@example.com", n=1)
+    if importlib.util.find_spec("caldav") is not None:
+        _FakeDAV.outcome = _ce.AuthorizationError(url="https://m.example/cgi-bin/cal/caldav/u/", reason="Unauthorized", status=401)
+        _sv = m2kcal._caldav; m2kcal._caldav = lambda: _types.SimpleNamespace(DAVClient=_FakeDAV)
+        try: m2kcal.connect(("https://m.example/cgi-bin/cal/caldav/", "via-cal@example.com", "pw"))
+        except m2kcal.M2KError: pass
+        finally: m2kcal._caldav = _sv
+_vout = _vbuf.getvalue()
+check("稽核行：IMAP 失敗帶 via=imap 與上游原文（detail），不含密碼",
+      "user=via-imap@example.com consecutive=1 via=imap detail=?AUTHENTICATIONFAILED??Invalid?credentials" in _vout
+      and "pw" not in _vout)
+if importlib.util.find_spec("caldav") is not None:
+    check("稽核行：CalDAV 失敗帶 via=caldav", "user=via-cal@example.com consecutive=1 via=caldav" in _vout)
+m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+
+# 稽核日誌欄位過濾：fail／blocked 兩條稽核行的帳號都經過 log_field
+m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+_evil = "a b\nc=d"
+_ebuf = _io.StringIO()
+with _ctxlib.redirect_stderr(_ebuf):
+    m2kcal.record_auth_failure(_evil, "pw"); m2kcal.record_auth_failure(_evil, "pw")
+    m2kcal.cred_blocked(_evil, "pw")
+_elines = [l for l in _ebuf.getvalue().splitlines() if l.strip()]
+check("稽核行：fail／blocked 的帳號都過濾（空白、換行、等號不會偽造出欄位或新行）",
+      len(_elines) == 3 and all("user=a?b?c?d" in l for l in _elines) and all("user=" in l and l.count(" user=") == 1 for l in _elines))
+m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+check("log_field：空白、換行、等號被換掉，無法偽造欄位",
+      all(c not in m2kcal.log_field("a b\nc=d\te") for c in " \n=\t") and m2kcal.log_field("who@example.com") == "who@example.com")
+check("log_field：長度上限", len(m2kcal.log_field("x" * 500)) == 100)
+
+if srv:
+    # find_group：通訊錄已拒絕帳密 → 直接回錯誤，不退回會議來源、不逐一送完所有子部門
+    _saved_fg = (srv._auth, m2kcal.list_directory_groups, m2kcal.directory_group_members,
+                 getattr(m2kcal, "connect"), srv._DIRGROUPS_CACHE.copy())
+    _tree2 = [{"name": "TEAM_X", "path": "/ORG/TEAM_X", "href": "/x"}] + \
+             [{"name": f"SUB{i}", "path": f"/ORG/TEAM_X/SUB{i}", "href": f"/s{i}"} for i in range(6)]
+    srv._auth = lambda ctx: ("u", "fg@example.com", "pw")
+    srv._DIRGROUPS_CACHE.clear()
+    _member_calls, _connects = [], []
+    def _members_401(href, auth=None):
+        _member_calls.append(href); raise m2kcal.M2KAuthRejected("讀群組成員失敗（CardDAV 回 401）。" + m2kcal.AUTH_REJECTED_HINT)
+    m2kcal.list_directory_groups = lambda auth: _tree2
+    m2kcal.directory_group_members = _members_401
+    m2kcal.connect = lambda *a, **k: _connects.append(1)
+    try:
+        _fg = srv.find_group("team_x", ctx=object())
+    finally:
+        (srv._auth, m2kcal.list_directory_groups, m2kcal.directory_group_members,
+         m2kcal.connect) = _saved_fg[:4]
+        srv._DIRGROUPS_CACHE.clear(); srv._DIRGROUPS_CACHE.update(_saved_fg[4])
+    check("find_group：成員讀取被 401 → 回錯誤並請使用者重新連接", _fg.startswith("錯誤：") and "重新連接" in _fg)
+    check("find_group：被 401 之後不再逐一送其他子部門（1 個請求，而非 7 個）", len(_member_calls) == 1)
+
+    srv._DIRGROUPS_CACHE.clear()
+    def _list_401(auth): raise m2kcal.M2KAuthRejected("讀公司通訊錄失敗（CardDAV 回 401）。" + m2kcal.AUTH_REJECTED_HINT)
+    m2kcal.list_directory_groups = _list_401
+    m2kcal.connect = lambda *a, **k: _connects.append(1)
+    srv._auth = lambda ctx: ("u", "fg2@example.com", "pw")
+    try:
+        _fg2 = srv.find_group("team_x", ctx=object())
+    finally:
+        srv._auth, m2kcal.list_directory_groups, m2kcal.connect = _saved_fg[0], _saved_fg[1], _saved_fg[3]
+        srv._DIRGROUPS_CACHE.clear(); srv._DIRGROUPS_CACHE.update(_saved_fg[4])
+    check("find_group：通訊錄列表被 401 → 直接回錯誤，不退回 CalDAV 會議來源（沒有第二次送密碼）",
+          _fg2.startswith("錯誤：") and _connects == [])
+
+    # book／update 的與會者健檢：通訊錄 401 要往上丟（不然接著又往 webmail、CalDAV 各送一次），其他錯誤照舊降級
+    _saved_vn = (srv._dir_groups, srv._missing_accounts)
+    _after = []
+    srv._missing_accounts = lambda auth, att: (_after.append(1), ([], True))[1]
+    def _raiser(exc): return lambda auth: (_ for _ in ()).throw(exc)
+    try:
+        srv._dir_groups = _raiser(m2kcal.M2KAuthRejected("讀公司通訊錄失敗（CardDAV 回 401）。" + m2kcal.AUTH_REJECTED_HINT))
+        _vn = None
+        try: srv._vet_note(("u", "vet@example.com", "pw"), ["a@example.com"])
+        except m2kcal.M2KAuthRejected as e: _vn = e
+        _after_401 = list(_after)
+        srv._dir_groups = _raiser(m2kcal.M2KError("未設定 M2K_ADBID"))
+        _vn2 = srv._vet_note(("u", "vet@example.com", "pw"), ["a@example.com"])
+    finally:
+        srv._dir_groups, srv._missing_accounts = _saved_vn
+    check("_vet_note：通訊錄 401 往上丟，後面的 webmail 驗證不再執行", _vn is not None and _after_401 == [])
+    check("_vet_note：通訊錄其他錯誤（如未設 ADBID）仍降級、繼續健檢", _vn2 == ([], []) and _after == [1])
+
+    # 端到端：book／update_event 遇到通訊錄 401 → 回「錯誤：…」、什麼都不往 webmail／CalDAV 送、也不暗示可能已寫入
+    _saved_e2e = (srv._auth, srv._dir_groups, m2kcal.connect, m2kcal.session_cookie, m2kcal.fetch_schedule)
+    _sent = []
+    srv._auth = lambda ctx: ("u", "e2e@example.com", "pw")
+    srv._dir_groups = _raiser(m2kcal.M2KAuthRejected("讀公司通訊錄失敗（CardDAV 回 401）。" + m2kcal.AUTH_REJECTED_HINT))
+    m2kcal.connect = lambda *a, **k: _sent.append("connect")
+    m2kcal.session_cookie = lambda *a, **k: _sent.append("session") or "key=x"
+    m2kcal.fetch_schedule = lambda *a, **k: _sent.append("schedule")
+    try:
+        _rb = srv.book("e2e", "2026-12-10 10:00", attendees=["a@example.com"], ctx=object())
+        _ru = srv.update_event("UID-1", add_attendees=["a@example.com"], ctx=object())
+    finally:
+        srv._auth, srv._dir_groups, m2kcal.connect, m2kcal.session_cookie, m2kcal.fetch_schedule = _saved_e2e
+    check("book／update_event：通訊錄 401 → 回錯誤並帶恢復方式，沒有任何請求往 webmail／CalDAV 送",
+          _sent == [] and all(x.startswith("錯誤：") and m2kcal.AUTH_REJECTED_HINT in x for x in (_rb, _ru)))
+    check("book／update_event：錯誤訊息不暗示「可能已建立／已修改」（健檢在任何寫入之前就停了）",
+          not any(w in x for x in (_rb, _ru) for w in ("已建立", "已修改", "可能已")))
+
+    # 工具內部丟 M2KError（可預期錯誤）：回「錯誤：…」，不當成非預期例外
+    import logging as _logging
+    class _H(_logging.Handler):
+        def __init__(self): super().__init__(); self.n = 0
+        def emit(self, rec): self.n += 1
+    _h = _H(); _lg = _logging.getLogger("m2k_mcp_server"); _lg.addHandler(_h)
+    def _raises_m2k(ctx=None): raise m2kcal.M2KError("查到一半被拒絕")
+    try:
+        _srv_auth = srv._auth; srv._auth = lambda ctx: None
+        _ro = _aio.run(srv._offload(_raises_m2k)(ctx=object()))
+    finally:
+        srv._auth = _srv_auth; _lg.removeHandler(_h)
+    check("_offload：工具丟 M2KError → 回「錯誤：…」且不記成非預期例外", _ro == "錯誤：查到一半被拒絕" and _h.n == 0)
 
 print("\n全部通過 ✅")

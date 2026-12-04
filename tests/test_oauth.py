@@ -137,8 +137,9 @@ from mcp.server.auth.provider import AuthorizationParams
 calls = {"n": 0}
 
 
-def _boom(auth):
+def _boom(auth, track=True):
     calls["n"] += 1
+    calls.setdefault("track", []).append(track)
     raise mo.m2kcal.M2KError("bad password")
 
 
@@ -184,6 +185,8 @@ with tempfile.TemporaryDirectory() as td:
         check("節流前失敗回 401", statuses[0] == 401)
         check("達上限後回 429", statuses[-1] == 429 and statuses[-2] == 429)
         check("429 後不再打上游", calls["n"] == mo.FAIL_LIMIT_IP)
+        check("登入頁驗證帳密不計入上游憑證失效保護（自有節流與 fail2ban 日誌，且帳號是剛打的未驗證字串）",
+              calls["track"] and not any(calls["track"]))
         with open(os.environ["M2K_AUTH_LOG"]) as f:
             log = f.read()
         check("失敗寫入 fail2ban 日誌", log.count("m2k-login-fail ip=9.9.9.9") == mo.FAIL_LIMIT_IP)
@@ -204,5 +207,76 @@ with tempfile.TemporaryDirectory() as td:
     finally:
         mo.m2kcal.connect = orig_connect
         del os.environ["M2K_AUTH_LOG"]
+
+# 9) /mcp 回 401 的診斷：原因＋（過期 token 才有的）帳號＋真實來源 IP，寫日誌
+import contextlib, io
+import m2kcal as _m2kcal
+import m2k_mcp_server as srv
+
+_now = time.time()
+_exp = crypto.seal({"t": "a", "e": _now - 60, "u": "who@example.com", "p": "pw", "c": "c", "s": ["m2k"]})
+_ref = crypto.seal({"t": "r", "e": _now + 600, "u": "who@example.com", "p": "pw", "c": "c", "s": ["m2k"]})
+check("diagnose：過期的 access token 解得開，指出是哪個帳號",
+      provider.diagnose_access_token(_exp) == ("expired", "who@example.com"))
+check("diagnose：換過金鑰的 token → unreadable、沒有帳號",
+      provider.diagnose_access_token(other.seal({"t": "a", "e": _now + 600, "u": "z@example.com"})) == ("unreadable", ""))
+check("diagnose：垃圾字串 → unreadable", provider.diagnose_access_token("not-a-token") == ("unreadable", ""))
+check("diagnose：拿 refresh token 當 access → wrong-type", provider.diagnose_access_token(_ref)[0] == "wrong-type")
+
+async def _drive(status, headers, method="POST", client=("172.18.0.1", 40000), path="/mcp"):
+    async def inner(scope, receive, send):
+        await send({"type": "http.response.start", "status": status, "headers": []})
+        await send({"type": "http.response.body", "body": b""})
+    sent = []
+    async def send(m): sent.append(m)
+    async def receive(): return {"type": "http.request", "body": b""}
+    scope = {"type": "http", "path": path, "method": method, "client": client,
+             "headers": [(k.encode(), v.encode()) for k, v in headers.items()]}
+    await srv._Auth401LogMiddleware(inner, provider)(scope, receive, send)
+    return sent
+
+def _logged(*a, **k):
+    _m2kcal._audit_seen.clear()
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        sent = run(_drive(*a, **k))
+    return buf.getvalue(), sent
+
+_o, _sent = _logged(401, {})
+check("401 日誌：沒有 XFF 時退回用連線來源（代理的 docker 閘道）當 ip",
+      "reason=missing" in _o and "ip=172.18.0.1" in _o)
+_o_hc, _ = _logged(401, {}, method="GET", client=("127.0.0.1", 37838))
+check("401 日誌：容器健康檢查（本機、無 XFF、GET）不記", _o_hc == "")
+_o, _sent = _logged(401, {"x-forwarded-for": "203.0.113.9, 172.18.0.1"})
+check("401 日誌：沒帶 token → reason=missing，記真實來源 IP（取自 X-Forwarded-For）與 method",
+      "reason=missing" in _o and "ip=203.0.113.9" in _o and "method=POST" in _o)
+check("401 日誌：不改變回應（照樣把 401 送出去）", _sent and _sent[0]["status"] == 401)
+_o, _ = _logged(401, {"authorization": "Bearer " + _exp, "x-forwarded-for": "198.51.100.7"})
+check("401 日誌：過期 token → reason=expired 並記帳號", "reason=expired user=who@example.com ip=198.51.100.7" in _o)
+check("401 日誌：絕不把 token 本身寫進日誌", _exp not in _o and _exp[5:25] not in _o)
+_o, _ = _logged(401, {"authorization": "Bearer garbage"})
+check("401 日誌：解不開的 token → reason=unreadable、帳號為 -", "reason=unreadable user=-" in _o)
+_o, _ = _logged(401, {"authorization": "Basic abc"})
+check("401 日誌：不是 Bearer → reason=not-bearer", "reason=not-bearer" in _o)
+_o, _ = _logged(401, {"x-forwarded-for": "203.0.113.9"}, method="GET", client=("127.0.0.1", 1))
+check("401 日誌：本機代理轉進來的 GET（有 XFF）不是健康檢查，要記", "reason=missing" in _o)
+_o, _ = _logged(200, {"authorization": "Bearer " + _exp})
+check("401 日誌：非 401 不記", _o == "")
+_o, _ = _logged(401, {"authorization": "Bearer " + _exp}, path="/other")
+check("401 日誌：非 /mcp 路徑不記", _o == "")
+_m2kcal._audit_seen.clear()
+buf = io.StringIO()
+with contextlib.redirect_stderr(buf):
+    run(_drive(401, {"authorization": "Bearer " + _exp})); run(_drive(401, {"authorization": "Bearer " + _exp}))
+check("401 日誌：同一原因短時間重複只記一行（用戶端重試不洗版）", buf.getvalue().count("m2k-mcp-401") == 1)
+
+_o_hc6, _ = _logged(401, {}, method="GET", client=("::ffff:127.0.0.1", 37838))
+check("401 日誌：IPv4-mapped 本機位址（::ffff:127.0.0.1）的健康檢查同樣不記", _o_hc6 == "")
+_o, _ = _logged(401, {"x-forwarded-for": "1.1.1.1 user=victim@example.com reason=expired"})
+check("401 日誌：X-Forwarded-For 夾帶空白與 key=value 也偽造不出新欄位（整串併進 ip 欄位）",
+      _o.count("user=") == 1 and _o.count("reason=") == 1 and "reason=missing user=-" in _o
+      and "ip=1.1.1.1?user?victim@example.com?reason?expired method=POST" in _o)
+_o, _ = _logged(401, {"x-forwarded-for": "9.9.9.9\nm2k-mcp-401 reason=expired user=victim ip=1.1.1.1"})
+check("401 日誌：換行不能偽造出第二行日誌", _o.count("\n") == 1)
 
 print("\n全部通過 ✅")

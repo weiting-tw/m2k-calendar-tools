@@ -127,6 +127,44 @@ Docker Hub、有新版就自動拉取並重建容器（資料在 volume，不受
   bridge 因此內建兩層防護：同一來源 IP 15 分鐘失敗 8 次、或全 server 15 分鐘
   失敗 20 次，就直接回 429 不再透傳給上游（成功登入不受限）。
 
+### 憑證失效保護與診斷日誌（看得出「是誰」）
+
+一個人的應用程式專用密碼被撤銷或過期後，他的 token 在到期前（最長 30 天）每次呼叫工具都會再
+送一次錯誤密碼給上游，可能讓 NAS 的 IP 被封、全員斷線。所以同一組憑證**連續被上游回 401 兩次**，
+就暫停送出約 15 分鐘（到期只讓一個呼叫去試探，成功即解除；試探逾時或遇到 403 這類沒結論的結果則放掉、讓下一個呼叫再試；換新密碼重新授權則立刻解除），工具回錯誤說明、
+不送上游。只算 401——403、逾時、連線錯誤、被導去 SSO 都不算，免得把 IP 被擋誤認成某人密碼失效。
+
+**保護範圍的限制**（照實說，不要以為萬無一失）：
+- 工具是並行執行的，**偵測到失效之前**同時進來的呼叫會一起送出去（最多多送幾次，之後才被擋）。
+- 會記錄失敗並被擋的是用應用程式專用密碼連 **CalDAV、IMAP、CardDAV（公司通訊錄）** 的呼叫，一個失敗全部一起擋；
+  `find_group`、`book`、`update_event` 讀通訊錄被拒後會立刻回錯誤，不再逐一送子部門、也不繼續往 webmail 與 CalDAV 送。
+  IMAP 的判斷：先看 RFC 5530 回應碼（`AUTHENTICATIONFAILED`、`EXPIRED` 算；`UNAVAILABLE`、`AUTHORIZATIONFAILED`、`LIMIT`、`INUSE` 等不算）；
+  沒有回應碼時，Mail2000 的措辭未知，寧可多算——只排除連線中斷、BAD、狀態錯誤、明講暫時性問題的。
+  **已知風險**：沒有回應碼、又不像暫時性的 NO（例如帳號沒開 IMAP）會被誤算成密碼失效，該使用者所有工具暫停 15 分鐘，
+  訊息還說密碼可能被撤銷。看到 `via=imap detail=…` 其實不是密碼問題，就要改 `m2kcal._imap_login_counts`。`others_agenda`、`find_room_slots`
+  等只打 webmail 排程端點的工具不在其中，不會被標記；它們靠「webmail 登入失敗快取 120 秒」（以帳號＋密碼為單位，
+  別人亂猜密碼不會連累本人）限制每次呼叫都重送密碼，連線錯誤因為密碼根本沒送出所以不快取。
+- OAuth 登入頁（`/login`）驗證帳密**不計入**這個保護，它有自己的節流與 `auth.log`。
+- 這是減少一個人的失效密碼連累全員的機會，**不保證**不會被上游封 IP，也不會解除已發生的封鎖或 SSO 閘門。
+
+事件寫到容器 stdout（`docker compose logs`），**不寫** `auth.log`（那份給 fail2ban 解析）。
+密碼與 token 不會出現在日誌：
+
+| 日誌行 | 意義 |
+|---|---|
+| `m2k-mcp-401 reason=expired user=… ip=… method=…` | `/mcp` 被拒：access token 過期（1 小時；多半用戶端會自己換新，沒換才需要重新連接） |
+| `m2k-mcp-401 reason=unreadable user=- …` | token 解不開：金鑰換過（volume 遺失／重佈署沒掛 `/data`）或格式錯，**全員會同時出現** |
+| `m2k-mcp-401 reason=missing …` | 沒帶 token（正在探索授權，或用戶端未登入）。本機健康檢查（每 30 秒的 `GET /mcp 401`）不記 |
+| `m2k-upstream-auth-fail user=… consecutive=N via=…` | 工具呼叫帶著某個 token 內的帳號與密碼去上游，被回 401。`via=caldav\|imap\|carddav` 是哪個協定回的（三者共用一個計數）；`via=imap` 另帶 `detail=`＝上游的拒絕原文（已解碼，上游若回顯密碼會被遮掉），用來確認「IMAP LOGIN 被回 NO 一律算帳密被拒」這個假設對不對（Mail2000 的措辭未知；若看到 detail 其實不是密碼問題，要回頭改 `_imap_login` 的分類）。`/login` 頁輸錯密碼不會產生這行（那邊只寫 `auth.log`），所以 OAuth 模式下這行指的就是「某人的 token 帶著失效密碼」。HTTP（Basic）模式下任何人都能帶假帳密產生這行，不能當證據 |
+| `m2k-upstream-auth-blocked user=… resume_in=Nm` | 該帳號已被暫停送出，N 分鐘後試探一次。**只會在工具呼叫時出現**，所以這行才是「誰的 token 帶著失效密碼」 |
+
+讀法：
+- **同一時間很多帳號一起失敗**，問題在上游（IP 被鎖、SSO 閘門），不是個別密碼。
+- 每個使用者每小時一行 `reason=expired` 是正常的（access token 效期 1 小時，用戶端換新前會被拒一次）。
+
+`ip=` 取自 `X-Forwarded-For`（沒有則用連線來源）；uvicorn 自己的 access log 在代理後面只會是 `172.18.0.1`。
+帳號與 IP 都是外部輸入，寫進日誌前會把空白、換行、`=` 等字元換成 `?`，無法偽造出別的欄位或別行。
+
 ### 搭配 fail2ban 在防火牆層封鎖攻擊來源（選配）
 
 驗證失敗會以固定格式寫入 `/data/auth.log`（`M2K_AUTH_LOG` 可改），

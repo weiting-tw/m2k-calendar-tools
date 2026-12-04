@@ -26,6 +26,7 @@ m2kcal — Mail2000 (m2k) 行事曆 CLI
       --start "2026-07-08 14:00" --end "2026-07-08 15:00" \
       --location "3F 會議室" --desc "討論進度"
 """
+import hashlib
 import os
 import re
 import sys
@@ -56,12 +57,41 @@ def _not_found_error():
     from caldav.lib import error as caldav_error
     return caldav_error.NotFoundError
 
+
+def _credential_rejected(err, url=None) -> bool:
+    """這個例外是不是「上游驗證了這組帳密並回 401」。caldav 對 401 與 403 都丟
+    AuthorizationError，但只有 401 是帳密被拒；403 是存取規則／來源 IP，
+    不能算到使用者的密碼頭上（見 cred_blocked）。url＝原本要連的 CalDAV 網址：
+    若 401 來自被導去的別條路徑（例如 SSO 閘門 /oauth2/…），那是閘門回的，不是 mail 伺服器驗證了這組帳密後拒絕，也不算。"""
+    from urllib.parse import urlparse
+    from caldav.lib import error as caldav_error
+    if not isinstance(err, caldav_error.AuthorizationError):
+        return False
+    err_url = getattr(err, "url", None)
+    if err_url and url:
+        base = urlparse(url).path.rstrip("/")
+        if base and not urlparse(str(err_url)).path.startswith(base):
+            return False
+    status = getattr(err, "status", None)          # 新版 caldav 才有 status；沒有就退回看 reason 文字（有測試）
+    if status is not None:
+        return status == 401
+    text = str(err).lower()
+    return ("401" in text or "unauthorized" in text) and "403" not in text and "forbidden" not in text
+
 DEFAULT_URL = "https://mail.gss.com.tw/cgi-bin/cal/caldav/"
 
 
 class M2KError(Exception):
     """可預期的操作錯誤（認證/參數/找不到資源）。
     CLI 端 catch 後印出離開；MCP 端 catch 後回傳錯誤字串，避免整個 server 被殺掉。"""
+
+
+AUTH_REJECTED_HINT = "請到 webmail 確認應用程式專用密碼，並重新連接 connector。"
+
+
+class M2KAuthRejected(M2KError):
+    """上游明確拒絕了這組帳密（HTTP 401）。呼叫端據此中止後續逐一查詢，別再多送錯誤密碼。
+    訊息自帶恢復方式，呼叫端可直接回給使用者。"""
 
 
 # ---------- .env 載入（不需額外套件）----------
@@ -182,16 +212,170 @@ def retry_read(fn, *, tries=None, what=""):
     raise last
 
 
-def connect(auth=None):
+# ---------- 稽核日誌與憑證失效保護 ----------
+_audit_seen: dict = {}
+_audit_lock = threading.Lock()      # 與憑證失敗表分開，audit 不會在持有那把鎖時被呼叫
+
+
+def log_field(v, n: int = 100) -> str:
+    """稽核日誌的欄位值：帳號（來自登入表單／token）與 IP（X-Forwarded-For）都是外部輸入，
+    空白或換行會偽造出別的欄位，所以只留安全字元。"""
+    return re.sub(r"[^\w.@+:\-]", "?", str(v))[:n]
+
+
+def audit(msg: str, key=None, every: int = 60) -> None:
+    """寫一行帶時間的稽核訊息到 stderr（容器日誌）。key 相同的訊息 every 秒內只寫一次，
+    免得用戶端重試把日誌洗滿。刻意不寫 auth.log：那份給 fail2ban 解析。"""
+    now = time.time()
+    if key is not None:
+        with _audit_lock:
+            if now - _audit_seen.get(key, 0) < every:
+                return
+            if len(_audit_seen) > 2000:
+                _audit_seen.clear()
+            _audit_seen[key] = now
+    msg = re.sub(r"[\x00-\x1f\x7f]", "?", msg)      # 帳號、IP 都是外部輸入，換行會偽造日誌行
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", file=sys.stderr, flush=True)
+
+
+# 上游（Mail2000）會把「短時間多次錯誤密碼」的來源 IP 封鎖，而本 server 對上游是單一 IP：
+# 一個人的應用程式專用密碼被撤銷／過期後，他的 token 在到期前（最長 30 天）每次呼叫工具
+# 都會再送一次錯誤密碼，足以讓全員斷線。所以同一組憑證連續被上游 401 達門檻就暫停送出，
+# 到期後只放行一次試探；成功就解除。擋在工具本體之前（server 的 _offload），不經 /login。
+AUTH_FAIL_LIMIT = 2
+AUTH_BLOCK_SECONDS = 900          # 與 /login 失敗節流視窗相同
+_auth_fail: dict = {}             # (帳號, 密碼指紋) -> (連續失敗次數, 最後失敗時間)
+_probing: set = set()             # 到期後已放行試探、還沒有結果的 key
+_auth_fail_lock = threading.Lock()
+
+
+def _cred_key(user, pwd):
+    # 指紋只存記憶體、不寫日誌；密碼一換指紋就變，重新授權立刻解除
+    return ((user or "").strip().lower(),
+            hashlib.sha256((pwd or "").encode("utf-8")).hexdigest()[:16])
+
+
+def cred_blocked(user, pwd, now=None) -> str:
+    """這組憑證近期被上游 401 達門檻 → 回給使用者看的說明；可以送則回空字串。"""
+    now = time.time() if now is None else now
+    k = _cred_key(user, pwd)
+    with _auth_fail_lock:
+        n, last = _auth_fail.get(k, (0, 0.0))
+        if n < AUTH_FAIL_LIMIT:
+            return ""
+        remaining = AUTH_BLOCK_SECONDS - (now - last)
+        if remaining <= 0:
+            # 到期：只讓這一個呼叫去試探。先在鎖內登記，並行進來的其他呼叫仍被擋；
+            # 試探若沒走到 connect()（例如 others_agenda）就沒有結果，會再擋一個週期
+            _auth_fail[k] = (n, now)
+            _probing.add(k)
+            return ""
+    left = max(1, int(-(-remaining // 60)))      # 無條件進位
+    audit(f"m2k-upstream-auth-blocked user={log_field(user)} resume_in={left}m", key=("blocked", user))
+    return (f"mail 伺服器已連續 {n} 次拒絕這個帳號的應用程式專用密碼（可能已被撤銷或過期）。"
+            f"為避免連累其他使用者（上游會封鎖本伺服器的 IP），暫停送出約 {left} 分鐘。"
+            "請到 webmail 確認或重新產生應用程式專用密碼，並重新連接 connector。")
+
+
+def record_auth_failure(user, pwd, via="", detail="") -> None:
+    """via＝哪個協定回的 401（caldav／imap／carddav，三個共用一個計數，日誌要分得出來）；
+    detail＝上游的回應文字（只有 IMAP 有：Mail2000 的拒絕措辭未知，留著日後才知道分類對不對）。"""
+    now = time.time()
+    k = _cred_key(user, pwd)
+    with _auth_fail_lock:
+        n = _auth_fail.get(k, (0, 0.0))[0] + 1     # 連續失敗：只有成功才歸零
+        _auth_fail[k] = (n, now)
+        _probing.discard(k)
+        if len(_auth_fail) > 1000:                 # 清掉一天前的舊紀錄，記憶體不無限成長
+            for old in [x for x, (_n, t) in _auth_fail.items() if now - t > 86400]:
+                del _auth_fail[old]
+    audit(f"m2k-upstream-auth-fail user={log_field(user)} consecutive={n}"
+          + (f" via={log_field(via, 10)}" if via else "")
+          + (f" detail={log_field(detail, 80)}" if detail else ""), key=("fail", user, n, via))
+
+
+def record_auth_ok(user, pwd) -> None:
+    k = _cred_key(user, pwd)
+    with _auth_fail_lock:
+        _auth_fail.pop(k, None)
+        _probing.discard(k)
+
+
+def release_probe(user, pwd) -> None:
+    """試探沒有得到結論（逾時、403、連線錯誤——不是 401）：不該為此再擋一整個週期，
+    讓下一個呼叫可以再試探。"""
+    k = _cred_key(user, pwd)
+    with _auth_fail_lock:
+        if k in _probing:
+            _probing.discard(k)
+            n, _last = _auth_fail.get(k, (0, 0.0))
+            _auth_fail[k] = (n, 0.0)
+
+
+_IMAP_REJECT_CODES = ("AUTHENTICATIONFAILED", "EXPIRED")       # RFC 5530：帳密不對／密碼已過期
+_IMAP_NOT_PASSWORD_CODES = ("UNAVAILABLE", "AUTHORIZATIONFAILED", "LIMIT", "INUSE", "SERVERBUG",
+                            "CONTACTADMIN", "PRIVACYREQUIRED",
+                            "ALERT")   # 認證沒問題：帳號權限、限額、伺服器問題；ALERT 是伺服器要人看的警告（如 IP 被擋）
+
+
+def _imap_login_counts(err) -> "tuple[bool, str]":
+    """IMAP LOGIN 的錯誤算不算「上游拒絕這組帳密」。回 (算不算, 回應文字)。
+    imaplib 對 NO 丟的是伺服器原文（bytes），所以要先解碼。有 RFC 5530 回應碼先看碼；沒有碼時
+    Mail2000 的措辭未知，採「寧可多算」——只排除連線中斷、BAD、狀態錯誤、明講暫時性問題的；
+    因此沒有回應碼、又不像暫時性的 NO（例如帳號沒開 IMAP）仍會被算進去，要靠日誌 detail 事後確認。"""
+    import imaplib
+    raw = err.args[0] if err.args else b""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+    if isinstance(err, imaplib.IMAP4.abort) or "command error" in text or "illegal in state" in text:
+        return False, text
+    m = re.match(r"\s*\[([A-Za-z-]+)", text)
+    code = m.group(1).upper() if m else ""
+    if code in _IMAP_REJECT_CODES:
+        return True, text
+    if code in _IMAP_NOT_PASSWORD_CODES:
+        return False, text
+    return (not re.search(r"unavailable|temporar|try (again|later)|busy|timeout|忙碌|稍後", text, re.I)), text
+
+
+def _imap_login(box, user, pwd) -> None:
+    """IMAP LOGIN。上游拒絕這組帳密算一次失敗、成功則歸零；其他錯誤（網路、暫時性問題）
+    不算。IMAP 在 CalDAV 之前就會被打（list_invitations），不計入就永遠擋不到。"""
+    import imaplib
+    try:
+        box.login(user, pwd)
+    except imaplib.IMAP4.error as err:
+        counted, text = _imap_login_counts(err)
+        if counted:
+            # detail 是上游原文，只為了日後確認分類對不對；萬一伺服器把 LOGIN 參數回顯，先把密碼遮掉
+            record_auth_failure(user, pwd, via="imap", detail=text.replace(pwd, "***") if pwd else text)
+        else:
+            release_probe(user, pwd)
+        raise
+    except Exception:
+        release_probe(user, pwd)
+        raise
+    record_auth_ok(user, pwd)
+
+
+def connect(auth=None, track=True):
     """auth=(url, user, pwd) 可覆寫憑證（MCP HTTP 模式每請求不同人）；
-    未給則走 creds()（環境變數 / .env / 互動輸入）。"""
+    未給則走 creds()（環境變數 / .env / 互動輸入）。
+    track=False：不記入憑證失效保護（OAuth /login 用——那裡有自己的節流與 fail2ban 日誌，
+    且帳號是使用者剛打的、未驗證的字串，不該進稽核日誌或計數）。"""
     url, user, pwd = auth or creds()
     # timeout 必設：MCP OAuth 登入頁會等這個驗證，無 timeout 時瀏覽器端會無限轉圈
     client = _caldav().DAVClient(url=url, username=user, password=pwd, timeout=30)
     try:
         principal = client.principal()
     except Exception as e:
+        if track:
+            if _credential_rejected(e, url):   # 只有上游回 401 才算；403／逾時／連線錯誤不算
+                record_auth_failure(user, pwd, via="caldav")
+            else:
+                release_probe(user, pwd)
         raise M2KError(f"登入失敗，請確認帳號密碼與 CalDAV 是否啟用: {e}")
+    if track:
+        record_auth_ok(user, pwd)
     return principal
 
 
@@ -947,6 +1131,20 @@ def _carddav_home(auth=None):
     return s, f"{cbase}/addressbooks/m{adbid}/", host_root
 
 
+def _carddav_401_is_ours(r, requested) -> bool:
+    """CardDAV 的 401 要是 mail 伺服器驗證我們的請求後回的才算帳密被拒。Session.request 預設跟著轉址，
+    被導去 SSO 閘門（/oauth2/…）之後的 401 是閘門回的，不能算在使用者頭上（同 _credential_rejected）。
+    沒有轉址就一定是我們請求的那個路徑回的；有轉址才比路徑，且兩邊都先解碼——href 含中文、空白或
+    小寫 %xx 時，requests 正規化過的最終網址與原字串不會逐字相等。"""
+    from urllib.parse import unquote, urlparse
+    if r.status_code != 401:
+        return False
+    if not getattr(r, "history", None):
+        return True
+    final = unquote(urlparse(str(getattr(r, "url", "") or "")).path)
+    return final.startswith(unquote(urlparse(requested).path).rstrip("/"))
+
+
 def list_directory_groups(auth=None):
     """列公司通訊錄的部門/群組樹，回 list[{name, path, href}]（用 app-password 讀
     CardDAV，不需 webmail session）。name＝群組名、path＝在組織樹的位置（供消歧）。"""
@@ -955,8 +1153,12 @@ def list_directory_groups(auth=None):
             '<d:prop><d:displayname/><d:resourcetype/></d:prop></d:propfind>')
     r = s.request("PROPFIND", home, data=body,
                   headers={"Depth": "1", "Content-Type": "application/xml"}, timeout=30)
+    if _carddav_401_is_ours(r, home):
+        record_auth_failure(*s.auth, via="carddav")
+        raise M2KAuthRejected("讀公司通訊錄失敗（CardDAV 回 401）。" + AUTH_REJECTED_HINT)
     if r.status_code != 207:
         raise M2KError(f"讀公司通訊錄失敗（CardDAV 回 {r.status_code}）。")
+    record_auth_ok(*s.auth)
     groups = []
     for resp in re.findall(r"<d:response>(.*?)</d:response>", r.text, re.S):
         href = re.search(r"<d:href>([^<]+)</d:href>", resp)
@@ -983,8 +1185,12 @@ def directory_group_members(href, auth=None):
             '<c:address-data/></d:prop></c:addressbook-query>')
     r = s.request("REPORT", coll, data=body,
                   headers={"Depth": "1", "Content-Type": "application/xml"}, timeout=30)
+    if _carddav_401_is_ours(r, coll):
+        record_auth_failure(*s.auth, via="carddav")
+        raise M2KAuthRejected("讀群組成員失敗（CardDAV 回 401）。" + AUTH_REJECTED_HINT)
     if r.status_code != 207:
         raise M2KError(f"讀群組成員失敗（CardDAV 回 {r.status_code}）。")
+    record_auth_ok(*s.auth)
     out, seen = [], set()
     # 逐張 vCard 取 FN + 第一個 EMAIL
     for card in re.split(r"BEGIN:VCARD", r.text)[1:]:
@@ -1093,7 +1299,7 @@ def imap_recent_contacts(user, pwd, host=None, per_folder=1500):
     M = imaplib.IMAP4_SSL(host or os.environ.get("M2K_IMAP_HOST", DEFAULT_IMAP_HOST),
                           993, timeout=30)
     try:
-        M.login(user, pwd)
+        _imap_login(M, user, pwd)
         folders = ["INBOX"]
         try:
             for b in (M.list()[1] or []):
@@ -1119,10 +1325,11 @@ def imap_recent_contacts(user, pwd, host=None, per_folder=1500):
                 msg = _email.message_from_bytes(part[1])
                 day = ""
                 try:
-                    d = _eutils.parsedate_to_datetime(msg.get("Date", ""))
+                    # Date 含 8-bit 字元時 get() 回的是 Header 物件，要先轉成字串
+                    d = _eutils.parsedate_to_datetime(str(msg.get("Date") or ""))
                     day = d.strftime("%Y-%m-%d")
-                except Exception as _e:
-                    note("有信件或資料夾讀取失敗，信件聯絡人池可能不完整", _e)
+                except Exception:
+                    pass   # Date 只用來排「最近往來」：缺、壞、怪編碼都只少了 last，聯絡人照記
                 pairs = _eutils.getaddresses(
                     (msg.get_all("From") or []) + (msg.get_all("To") or [])
                     + (msg.get_all("Cc") or []))
@@ -1193,7 +1400,7 @@ def imap_recent_invitations(user, pwd, host=None, days=14, per_folder=300):
                             timeout=30)
     out = []
     try:
-        box.login(user, pwd)
+        _imap_login(box, user, pwd)
         box.select("INBOX", readonly=True)
         since = (dt.date.today() - dt.timedelta(days=days)).strftime("%d-%b-%Y")
         typ, data = box.search(None, "SINCE", since)
@@ -1342,17 +1549,36 @@ def busy_from_shared(principal, emails, s, e):
 # 對全公司任何人都回完整事件（不必對方分享），但只吃 webmail 登入 cookie，
 # 拿 CalDAV 的 Basic 認證直打會被 nginx 回 410。登入是 SAML，程式換不到 cookie，
 # 只能由使用者從已登入的瀏覽器複製過來、client 端持有，伺服器用完即丟（見 docs/adr/0002）。
-# 實測 13 個 cookie 裡只有 `key` 是必要的；其餘（m2kuid/m2kps/dt*/rx*）帶不帶都無關。
+# 2026-09 實測 13 個 cookie 裡只有 `key` 是必要的。2026-12 起 mail 前面多了 oauth2-proxy SSO 閘門
+# （沒帶閘門 cookie 一律 302 → /oauth2/start），已登入瀏覽器的請求除了 `key` 還帶
+# `_oauth2_proxy_0`／`_oauth2_proxy_1`（大 cookie 分段），所以要複製整串、不能只抄 key。
+# Cookie 字串由程式原樣送出，不做裁剪；其餘 dt*/rx* 之類的追蹤 cookie 帶不帶都無關。
 M2K_BASE = os.environ.get("M2K_BASE", "https://mail.gss.com.tw")
 SCHED_PATH = "/cgi-bin/cal/calsrv/schedule/"
 MAX_SCHED_PEOPLE = 30          # 一人一支請求，一次最多查幾人
 REPLY_ZH = {0: "未回覆", 1: "已接受", 2: "已拒絕", 3: "暫定"}   # attendee_reply_status（實機樣本推得）
-NO_COOKIE_HINT = ("查他人行事曆需要 webmail Cookie（排程端點不吃 CalDAV 密碼）。"
-                  "從已登入的瀏覽器 DevTools → Application → Cookies → mail.gss.com.tw 複製名為 key 的值，"
-                  "寫成 key=<值>（整串 Cookie 也可以，但只有 key 是必要的）：\n"
+COOKIE_HOWTO = ("從已登入的 webmail 頁面開 DevTools → Network → 點任一個對 mail.gss.com.tw 的請求 → "
+                "Request Headers → 複製『整串』Cookie 的值（要含 key 與 _oauth2_proxy_0／_oauth2_proxy_1 等分段 cookie，"
+                "不能只抄 key）")
+NO_COOKIE_HINT = ("查他人行事曆需要 webmail 登入狀態（排程端點不吃 CalDAV 密碼；mail 前面有 SSO 閘門，"
+                  "只帶 key 會被導去 /oauth2/start）。" + COOKIE_HOWTO + "：\n"
                   "  stdio 模式：設環境變數 M2K_COOKIE；HTTP 模式：請求帶 X-M2K-Cookie 標頭；\n"
                   "  OAuth 模式：重新連接時在登入頁貼上。Cookie 為短效，過期需重貼。\n"
                   "或改用 webmail「m2k 助手」使用者腳本的「查看與會者空檔」。")
+
+
+def _gate_rejected(code):
+    """HTTP 3xx＝請求被 SSO 閘門導去登入：Cookie 缺 _oauth2_proxy* 或閘門 session 已失效。
+    HTTP 401/403＝被存取規則擋下：Cookie 失效，或這台伺服器的來源 IP 被擋。
+    回 M2KError，否則 None。訊息含「過期」：自動換來的 session 失效時，_others_schedule 會據此重新登入一次
+    （與舊行為一致；登入失敗有 120 秒負快取，重登過不了閘門也不會一直送密碼）。"""
+    if code in (401, 403):
+        return M2KError(f"webmail 拒絕了請求（HTTP {code}）：Cookie 失效或過期，或這台伺服器的來源 IP／存取規則被擋。"
+                        "同一組 Cookie 在瀏覽器查得到、這裡不行，就偏向來源 IP 被擋。")
+    if 300 <= code < 400:
+        return M2KError(f"webmail 的 SSO 閘門沒接受這組 Cookie（HTTP {code}，導向登入）。"
+                        "多半是缺 _oauth2_proxy_* 或閘門 session 已失效、過期；" + COOKIE_HOWTO + "。")
+    return None
 
 
 def _epoch(t):
@@ -1398,7 +1624,7 @@ def parse_schedule(data, who):
     import json
     code = int(data.get("rspCode") or 0)
     if code == -100:   # Invalid Session（實測）：cookie 壞了或過期
-        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製 key= 那一個 cookie。")
+        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie（含 key= 與 _oauth2_proxy_*）。")
     if code == -102:   # 實測：查無帳號時 rspMsg 為空；路徑打錯時 rspMsg 是 "unknown request."
         msg = (data.get("rspMsg") or "").strip()
         raise M2KError(f"查無此帳號：{who}" if not msg else f"排程端點拒絕請求（{msg}）")
@@ -1441,8 +1667,12 @@ def parse_schedule(data, who):
 # 這讓「查他人行事曆」不必再手動貼 cookie——用已設定的同一組憑證即可，風險不變（單一用途、可撤銷）。
 _LOGIN_PATH = "/cgi-bin/login"
 _SESSION_TTL = 600            # 換到的 cookie 快取 10 分鐘，避免每次呼叫都重登
-_session_cache = {}           # user -> (cookie_str, expiry_epoch)
+_session_cache = {}           # (帳號, 密碼指紋) -> (cookie_str, expiry_epoch)
 _session_lock = threading.Lock()
+# 登入失敗也快取一小段時間：SSO 閘門擋著時每次工具呼叫都再 POST 一次密碼毫無意義，
+# 還會讓共用的來源 IP 白白多一筆登入請求（force 也一樣——剛失敗就強制重登只會再失敗）
+_LOGIN_FAIL_TTL = 120
+_login_fail_cache = {}        # (帳號, 密碼指紋) -> (錯誤訊息, expiry_epoch)
 
 
 def login_cookie(auth):
@@ -1451,16 +1681,37 @@ def login_cookie(auth):
     url, user, pwd = auth
     try:
         sess = requests.Session()
-        sess.post(M2K_BASE + _LOGIN_PATH,
-                  data={"USERID": user, "PASSWD": pwd, "lang": "tw"},
-                  headers={"User-Agent": "Mozilla/5.0 (m2k-calendar)",
-                           "Referer": M2K_BASE + _LOGIN_PATH + "?index=1&lang=tw"},
-                  timeout=30, allow_redirects=False)
+        resp = sess.post(M2K_BASE + _LOGIN_PATH,
+                         data={"USERID": user, "PASSWD": pwd, "lang": "tw"},
+                         headers={"User-Agent": "Mozilla/5.0 (m2k-calendar)",
+                                  "Referer": M2K_BASE + _LOGIN_PATH + "?index=1&lang=tw"},
+                         timeout=30, allow_redirects=False)
     except requests.RequestException as err:
-        raise M2KError(f"webmail 登入連線失敗：{err}")
+        e = M2KError(f"webmail 登入連線失敗：{err}")
+        # 連不上（密碼還沒送出）：session_cookie 不快取這種失敗。讀取逾時不算——那時密碼已經送出去了
+        # 連線被對方在收完請求後切斷（包著 ProtocolError）同樣算已送出
+        from urllib3.exceptions import ProtocolError
+        e.transient = (isinstance(err, requests.ConnectionError)
+                       and not isinstance(err.args[0] if err.args else None, ProtocolError))
+        raise e
     key = sess.cookies.get("key")
     if not key:
-        raise M2KError("webmail 登入沒拿到 session（帳號或應用程式專用密碼可能不對）。")
+        loc = resp.headers.get("Location", "")
+        if 300 <= resp.status_code < 400 and loc:
+            from urllib.parse import urlparse
+            path = urlparse(loc).path or loc
+            if path.startswith("/oauth2/"):
+                # 實測：被轉去 oauth2-proxy 發生在驗證密碼之前，換不到跟密碼對錯無關
+                raise M2KError(f"webmail 登入入口被導向 {path}（SSO 閘門），"
+                               "無法用帳密自動換 session；與帳號或密碼對錯無關。")
+            # 其他轉址不知道是什麼（Mail2000 錯誤密碼時是否也 302 回登入頁沒有紀錄），不下結論
+            raise M2KError(f"webmail 登入被導向 {path}（HTTP {resp.status_code}），沒拿到 session；"
+                           "原因不明，可能是登入流程改了，也可能是帳密不對。")
+        if resp.status_code in (401, 403):
+            raise M2KError(f"webmail 登入被拒（HTTP {resp.status_code}）：多半是這台伺服器的來源 IP "
+                           "或存取規則被擋，不是密碼錯。")
+        raise M2KError(f"webmail 登入沒拿到 session（HTTP {resp.status_code}；"
+                       "帳號或應用程式專用密碼可能不對）。")
     return f"key={key}"
 
 
@@ -1468,16 +1719,31 @@ def session_cookie(auth, force=False):
     """取一個可用的 webmail cookie（帶快取）。auth=(url,user,pwd)；缺 user/pwd 回空字串。"""
     if not auth or not auth[1] or not auth[2]:
         return ""
-    user = auth[1]
+    # key 含密碼指紋：HTTP 模式任何人都能帶 Basic 標頭，只用帳號當 key 的話，
+    # 別人用亂打的密碼就能毒化（登入失敗快取）或借走（session 快取）受害者的快取
+    key = _cred_key(auth[1], auth[2])
     now = time.time()
     with _session_lock:
+        bad = _login_fail_cache.get(key)
+        if bad and bad[1] > now:
+            raise M2KError(bad[0])
         if not force:
-            hit = _session_cache.get(user)
+            hit = _session_cache.get(key)
             if hit and hit[1] > now:
                 return hit[0]
-    ck = login_cookie(auth)          # 不在鎖內做網路呼叫
+    try:
+        ck = login_cookie(auth)      # 不在鎖內做網路呼叫
+    except M2KError as err:
+        if not getattr(err, "transient", False):     # 連線錯誤沒送出密碼，不必快取
+            with _session_lock:
+                if len(_login_fail_cache) > 1000:
+                    for old in [x for x, (_m, t) in _login_fail_cache.items() if t <= now]:
+                        del _login_fail_cache[old]
+                _login_fail_cache[key] = (str(err), now + _LOGIN_FAIL_TTL)
+        raise
     with _session_lock:
-        _session_cache[user] = (ck, now + _SESSION_TTL)
+        _session_cache[key] = (ck, now + _SESSION_TTL)
+        _login_fail_cache.pop(key, None)
     return ck
 
 
@@ -1499,6 +1765,9 @@ def fetch_schedule(cookie, email, s, e):
     if not (cookie or "").strip():
         raise M2KError(NO_COOKIE_HINT)
     code, ctype, text = _sched_get(cookie.strip(), email, _epoch(s), _epoch(e))
+    gate = _gate_rejected(code)
+    if gate:
+        raise gate
     if code != 200 or "json" not in ctype.lower():
         raise M2KError(f"webmail Cookie 無效或已過期（HTTP {code}），請從已登入的瀏覽器重新複製。")
     try:
@@ -1535,6 +1804,9 @@ def _feeds_json(cookie, path, params=None):
     except requests.RequestException as err:
         # 轉成 M2KError：一次查好幾間時只算那一間查不到（訊息不可含「過期」，否則會被當成 session 失效去重換）
         raise M2KError(f"連線 webmail 行事曆失敗或逾時（{err}）")
+    gate = _gate_rejected(code)
+    if gate:
+        raise gate
     if code != 200 or "json" not in ctype.lower():
         raise M2KError(f"webmail Cookie 無效或已過期（HTTP {code}），請從已登入的瀏覽器重新複製。")
     try:
@@ -1548,7 +1820,7 @@ def public_calendars(cookie):
     data = _feeds_json(cookie, PUBLIC_FEEDS)
     code = int(data.get("rspCode") or 0)
     if code == -100:
-        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製 key= 那一個 cookie。")
+        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie（含 key= 與 _oauth2_proxy_*）。")
     if code != 0:
         raise M2KError(f"公用行事曆清單回 rspCode {code} {data.get('rspMsg') or ''}".rstrip())
     return [{"id": str(c["id"]), "name": str(c.get("display_name") or c["id"])}
