@@ -4,6 +4,10 @@ status: accepted
 
 # MCP 用 CalDAV 帳密自動換 webmail session，取代手動貼 Cookie
 
+> 2026-12-04 註記：mail 前面已加 oauth2-proxy SSO 閘門，`/cgi-bin/login` 一律 302 → `/oauth2/start`，
+> 本 ADR 的自動換法在該環境失效，回到 ADR-0002 的手動貼 Cookie——但要貼**整串**（含 `_oauth2_proxy_*`），
+> 不再只有 `key`。正文是 1.15.0 當時的決策，保留不改。
+
 ADR-0002 讓查同事行程改用 webmail Cookie 透傳，但要使用者手動從瀏覽器複製、且短效常過期。
 實測發現：CalDAV 用的那組帳號＋應用程式專用密碼，純 POST 到 `/cgi-bin/login`
 （不需 challenge-response）即可換到 webmail session（`key` cookie），該 cookie 打排程端點正常。

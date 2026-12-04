@@ -258,7 +258,7 @@ border-radius:8px;font-size:14px;cursor:pointer}}button:disabled{{background:#94
 <input name="user" placeholder="帳號（可省略 @{DEFAULT_DOMAIN}）" autocomplete="username" required>
 <input name="password" type="password" placeholder="應用程式專用密碼" autocomplete="current-password" required>
 <details><summary class="note" style="cursor:pointer">選填：webmail Cookie（要查同事行程才需要）</summary>
-<textarea name="cookie" rows="3" placeholder="已登入的 webmail → F12 → Application → Cookies → 複製名為 key 的值，貼成 key=<值>（整串 Cookie 也可以）" style="width:100%;box-sizing:border-box;margin:6px 0;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;padding:8px"></textarea>
+<textarea name="cookie" rows="3" placeholder="已登入的 webmail → F12 → Network → 任一請求 → Request Headers → 複製整串 Cookie 的值（要含 key 與 _oauth2_proxy_*，不能只抄 key）" style="width:100%;box-sizing:border-box;margin:6px 0;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;padding:8px"></textarea>
 <p class="note">Cookie 為短效，過期時重新連接再貼一次即可。</p></details>
 <button id="sb" type="submit">驗證並授權</button>
 <p class="note">憑證只用來即時驗證並加密封入你的存取權杖，伺服器不儲存。
@@ -353,7 +353,7 @@ code{{background:#f1f5f9;border-radius:4px;padding:1px 5px;font-size:12px;word-b
         # 打一次 CalDAV 驗證憑證（blocking → 丟 worker thread）
         auth = (os.environ.get("M2K_URL", m2kcal.DEFAULT_URL), user, pwd)
         try:
-            await anyio.to_thread.run_sync(lambda: m2kcal.connect(auth))
+            await anyio.to_thread.run_sync(lambda: m2kcal.connect(auth, track=False))
         except m2kcal.M2KError:
             self._record_fail(ip)
             entry["tries"] += 1
@@ -436,6 +436,20 @@ code{{background:#f1f5f9;border-radius:4px;padding:1px 5px;font-size:12px;word-b
             raise TokenError("invalid_scope", "要求的 scope 超出原授權範圍")
         return self._mint(client.client_id, scopes or refresh_token.scopes,
                           refresh_token.m2k_user, refresh_token.m2k_pass, refresh_token.m2k_cookie)
+
+    def diagnose_access_token(self, token: str) -> tuple[str, str]:
+        """/mcp 回 401 的原因，只給日誌用：('unreadable'|'wrong-type'|'expired'|'rejected', 帳號)。
+        crypto.open 不看效期，所以過期的 token 仍解得開、能指出是哪個帳號；解不開（金鑰換過、
+        被竄改、格式錯）沒有帳號。"""
+        d = self.crypto.open(token)
+        if not d:
+            return "unreadable", ""
+        user = str(d.get("u") or "")
+        if d.get("t") != "a":
+            return "wrong-type", user
+        if d.get("e", 0) < time.time():
+            return "expired", user
+        return "rejected", user
 
     async def load_access_token(self, token: str):
         d = self._open_typed(token, "a")

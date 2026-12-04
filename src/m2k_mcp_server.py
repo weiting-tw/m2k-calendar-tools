@@ -101,6 +101,17 @@ def _auth(ctx):
     return (os.environ.get("M2K_URL", m2kcal.DEFAULT_URL), user, pwd)
 
 
+def _blocked_credential(ctx) -> str:
+    """本次呼叫的帳密若近期被上游連續 401（見 m2kcal.cred_blocked），回說明；否則空字串。
+    只看 OAuth／HTTP 這種共用部署的憑證；stdio 是本機單人，不會連累別人，也不能在這裡
+    觸發 creds() 的互動輸入。"""
+    try:
+        auth = _auth(ctx)
+    except m2kcal.M2KError:
+        return ""
+    return m2kcal.cred_blocked(auth[1], auth[2]) if auth and auth[1] else ""
+
+
 COOKIE_HEADER = "x-m2k-cookie"
 
 
@@ -116,18 +127,31 @@ def _explicit_cookie(ctx):
     return os.environ.get("M2K_COOKIE", "")
 
 
+_session_fail = threading.local()   # 最近一次自動換 session 失敗的原因，拿不到時如實說明
+
+
 def _cookie(ctx, force=False):
     """取 webmail Cookie（查他人行事曆用）。先看使用者明確提供的；沒有就用本次的
     CalDAV 帳密（應用程式專用密碼）向 /cgi-bin/login 自動換一個、帶快取。
-    兩者都拿不到才回空字串，由呼叫端明講。force=True 強制重換（session 過期時）。"""
+    兩者都拿不到才回空字串，由呼叫端用 _no_session_detail() 明講。
+    force=True 強制重換（session 過期時）。"""
+    _session_fail.reason = ""
     if not force:
         explicit = _explicit_cookie(ctx)
         if explicit.strip():
             return explicit
     try:
         return m2kcal.session_cookie(_auth(ctx) or m2kcal.creds(), force=force)
-    except m2kcal.M2KError:
+    except m2kcal.M2KError as err:
+        _session_fail.reason = str(err)
         return ""
+
+
+def _no_session_detail() -> str:
+    """_cookie 回空字串時的統一說明：自動換失敗的原因（有的話）＋手動提供 Cookie 的做法。
+    原因不能省：登入入口被導去 SSO 時叫人「檢查帳密」是錯的方向。"""
+    reason = getattr(_session_fail, "reason", "")
+    return (f"自動換 webmail session 失敗：{reason}\n" if reason else "") + m2kcal.NO_COOKIE_HINT
 
 
 def _others_schedule(cookie, emails, s, e, ctx=None, fetch=None):
@@ -255,8 +279,7 @@ def _calsrv(ctx, me: str) -> "m2knative.Calsrv":
     me 是登入帳號，用來分辨會議是不是自己召集的。"""
     cookie = _cookie(ctx).strip()
     if not cookie:
-        raise m2kcal.M2KError("寫入行事曆需要 webmail session，但用目前的帳密換不到"
-                              "（請確認應用程式專用密碼）。")
+        raise m2kcal.M2KError("寫入行事曆需要 webmail session。\n" + _no_session_detail())
     return m2knative.Calsrv(cookie, refresh=lambda: _cookie(ctx, force=True), me=me)
 
 
@@ -583,6 +606,9 @@ def _calendar_payload(s: "dt.datetime", e: "dt.datetime", ctx,
     （CONTEXT.md）。所以先讀分享的（資料較完整：有地點、描述、與會者），沒分享
     就改走排程端點（自動換 webmail session，任何人都查得到，但只有時間、標題與
     出席狀態）；兩條都不通才說查不到。"""
+    blocked = _blocked_credential(ctx)
+    if blocked:      # show_calendar／calendar_data 不經 _offload，這裡補擋
+        raise m2kcal.M2KError(blocked)
     auth = _auth(ctx) or m2kcal.creds()
     me = auth[1]
     owners = [{"email": me, "label": me.split("@")[0]}]
@@ -830,6 +856,8 @@ def _group_mailbox_paths(auth) -> dict:
     try:
         return {m2kcal.group_mailbox(g["name"], auth[1]): g.get("path", "")
                 for g in _dir_groups(auth) if g.get("name")}
+    except m2kcal.M2KAuthRejected:
+        raise     # 通訊錄已拒絕這組帳密：讓 book 停下來，別再往 webmail、CalDAV 各送一次
     except Exception:
         return {}
 
@@ -884,6 +912,8 @@ def _vet_note(auth, attendees) -> tuple[list[str], list[str]]:
     blockers, notes = [], []
     try:
         r = m2kcal.vet_attendees(attendees, _group_mailbox_paths(auth))
+    except m2kcal.M2KAuthRejected:
+        raise
     except Exception:
         r = {"invalid": [], "covered": []}
     if r["invalid"]:
@@ -929,6 +959,9 @@ def find_group(name: str, recursive: bool = True, ctx: Context = None) -> str:
     try:
         dm = m2kcal.match_directory_groups(_dir_groups(auth), name)
         dir_err = ""
+    except m2kcal.M2KAuthRejected as e:
+        # 通訊錄已拒絕這組帳密：不退回會議來源（那會再送一次同一組錯誤密碼去 CalDAV）
+        return f"錯誤：{e}"
     except Exception as e:  # CardDAV 讀不到（未設 ADBID/權限/網路）就退回會議來源
         dm = []
         dir_err = f"{type(e).__name__}: {e}"
@@ -937,9 +970,16 @@ def find_group(name: str, recursive: bool = True, ctx: Context = None) -> str:
                  ("（請確認要哪個再 book）：" if len(dm) > 1 else "：")]
         all_groups = _dir_groups(auth)
         for g in dm[:6]:
+            auth_dead = []     # 通訊錄已拒絕這組帳密：後面的子部門別再逐一送（一次呼叫可能 24 個）
+
             def members_of(grp):
+                if auth_dead:
+                    return []
                 try:
                     return [em for _, em in m2kcal.directory_group_members(grp["href"], auth)]
+                except m2kcal.M2KAuthRejected as err:
+                    auth_dead.append(err)
+                    return []
                 except Exception:
                     return []
 
@@ -954,6 +994,8 @@ def find_group(name: str, recursive: bool = True, ctx: Context = None) -> str:
                         seen_em.add(em.lower())
                         sub_emails.append(em)
             total = emails + sub_emails
+            if auth_dead:
+                return f"錯誤：{auth_dead[0]}"
 
             head = f"\n▸ {g['name']}  {g['path']}（直屬 {len(emails)} 人"
             head += f"、子部門 {len(sub_emails)} 人，合計 {len(total)} 人）" if subs else "）"
@@ -1065,8 +1107,8 @@ def _schedule_view(email, s, e, ctx) -> str:
     """對方沒分享時，改用排程端點列出他的行程（自動換 webmail session）。"""
     cookie = _cookie(ctx).strip()
     if not cookie:
-        return (f"找到 {email}，但對方未分享行事曆，也拿不到 webmail session"
-                "（請確認帳密設定），無法查看。")
+        return (f"找到 {email}，但對方未分享行事曆，改查排程資料又拿不到 webmail session，"
+                f"無法查看。\n{_no_session_detail()}")
     got, _dropped = _others_schedule(cookie, [email], s, e, ctx)
     res = got.get(email.lower())
     if isinstance(res, Exception) or res is None:
@@ -1230,7 +1272,7 @@ def others_agenda(emails: list[str], start: str = "", days: int = 7,
     會用已設定的帳密自動換 webmail session；帳密不對或登入失敗才會回錯誤說明。"""
     cookie = _cookie(ctx)
     if not cookie.strip():
-        return "錯誤：" + m2kcal.NO_COOKIE_HINT
+        return "錯誤：" + _no_session_detail()
     if not emails:
         return "錯誤：請給至少一個 email。"
     try:
@@ -1250,7 +1292,7 @@ def _public_calendars(ctx):
     """列公用行事曆，回 (cookie, 清單)；自動換來的 session 過期時重換一次。拿不到 session 丟 M2KError。"""
     cookie = _cookie(ctx).strip()
     if not cookie:
-        raise m2kcal.M2KError("查公用行事曆需要 webmail session，但用目前的帳密換不到（請確認帳密設定）。")
+        raise m2kcal.M2KError("查公用行事曆需要 webmail session。\n" + _no_session_detail())
     try:
         return cookie, m2kcal.public_calendars(cookie)
     except m2kcal.M2KError as err:
@@ -1457,8 +1499,14 @@ def _offload(fn):
         def call():
             # 每次呼叫先清，避免沿用同一 worker thread 的上次殘留
             m2kcal.clear_notes()
+            blocked = _blocked_credential(kwargs.get("ctx"))
+            if blocked:      # 已知失效的憑證不再送上游（保護共用 IP），工具本體不執行
+                return "錯誤：" + blocked
             try:
                 out = fn(*args, **kwargs)
+            except m2kcal.M2KError as err:
+                # 可預期的錯誤（例如查到一半才發現憑證被上游拒絕）：不當成非預期，也不留 traceback
+                return f"錯誤：{err}"
             except Exception as err:
                 logging.getLogger(__name__).exception("tool %s failed", fn.__name__)
                 # 寫入類可能已經生效（例如請求送出後才逾時），直接重試會重複建立
@@ -1480,6 +1528,7 @@ def build_server(oauth=False, issuer=None) -> MCPServer:
         provider, auth_settings = m2k_oauth.create(issuer)
         server = MCPServer("m2k-calendar", version=__version__,
                            auth_server_provider=provider, auth=auth_settings)
+        server._m2k_provider = provider      # _run_http 用它診斷 /mcp 的 401
         m2k_oauth.add_login_routes(server, provider)
     else:
         server = MCPServer("m2k-calendar", version=__version__)
@@ -1509,6 +1558,54 @@ class _NoBufferMiddleware:
         return await self.app(scope, receive, send2)
 
 
+class _Auth401LogMiddleware:
+    """OAuth 模式：/mcp 回 401 時記一行原因、帳號（過期的 token 才有）與真實來源 IP，寫容器 stdout
+    （不寫 auth.log——那份給 fail2ban 解析）。沒有這行，日誌只看得到「401」，分不出是沒帶 token、
+    token 過期、還是金鑰換過導致全員解不開。本機健康檢查（loopback、無 X-Forwarded-For、GET）
+    每 30 秒一次，略過。只記不擋，絕不影響回應。"""
+
+    def __init__(self, app, provider):
+        self.app = app
+        self.provider = provider
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http" or not scope.get("path", "").startswith("/mcp"):
+            return await self.app(scope, receive, send)
+        status = []
+
+        async def send2(msg):
+            if msg["type"] == "http.response.start":
+                status.append(msg["status"])
+            await send(msg)
+
+        await self.app(scope, receive, send2)
+        if status and status[0] == 401:
+            try:
+                self._log(scope)
+            except Exception:      # 診斷失敗不能影響請求
+                pass
+
+    def _log(self, scope):
+        h = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        peer = (scope.get("client") or ("?", 0))[0]
+        xff = h.get("x-forwarded-for", "").split(",")[0].strip()
+        ip = m2kcal.log_field(xff or peer)
+        method = m2kcal.log_field(scope.get("method", "?"), 10)
+        auth = h.get("authorization", "")
+        user = ""
+        if not auth:
+            if method == "GET" and not xff and peer in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                return          # 容器健康檢查
+            reason = "missing"
+        elif auth.lower().startswith("bearer "):
+            reason, user = self.provider.diagnose_access_token(auth[7:].strip())
+        else:
+            reason = "not-bearer"
+        m2kcal.audit(f"m2k-mcp-401 reason={reason} user={m2kcal.log_field(user) if user else '-'} "
+                     f"ip={ip} method={method}",
+                     key=("401", reason, user, ip, method))
+
+
 def _run_http(server: "MCPServer", host: str, port: int, issuer: str | None = None) -> None:
     import uvicorn
     # transport_security 一律明確給（_transport_security 不回 None），SDK 依 host 參數
@@ -1520,8 +1617,11 @@ def _run_http(server: "MCPServer", host: str, port: int, issuer: str | None = No
                                      session_idle_timeout=None, max_sessions=None)
     # timeout_graceful_shutdown：SSE 長連線不會自己斷，收到 SIGTERM 後
     # 最多等 3 秒就強制關閉，容器 stop/重啟才不會卡住
-    uvicorn.run(_NoBufferMiddleware(app), host=host, port=port,
-                timeout_graceful_shutdown=3)
+    app = _NoBufferMiddleware(app)
+    provider = getattr(server, "_m2k_provider", None)
+    if provider is not None:          # 只有 OAuth 模式有 provider
+        app = _Auth401LogMiddleware(app, provider)
+    uvicorn.run(app, host=host, port=port, timeout_graceful_shutdown=3)
 
 
 if __name__ == "__main__":

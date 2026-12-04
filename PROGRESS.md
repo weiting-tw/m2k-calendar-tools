@@ -2,6 +2,76 @@
 
 最後更新：2026-09-21（使用者腳本合併 + 他人行事曆走排程端點）
 
+## 2026-12-04 修正紀錄：自動換 session 失敗要說真正原因；缺 Date 的信不再誤報
+- 實測（從開發機）`mail.gss.com.tw` 的 `/`、`/cgi-bin/login`、排程端點全部 302 → `/oauth2/start`，
+  連帶假帳密、假 `key` cookie 也一樣——**1.15.0 的「帳密自動換 session」在該環境已失效**，
+  下面 2026-09-22 那段的實測結論過時。部署主機（NAS）看到的是否相同**尚未驗證**。
+- 使用者回報「頁面還抓得到」：已登入瀏覽器的 cookie 名稱除 `key` 外還有 `_oauth2_proxy_0`／`_oauth2_proxy_1`
+  （oauth2-proxy 的分段 session cookie）。使用者腳本是頁面內 `fetch(..., {credentials:"include"})`，
+  整個 cookie jar 自動帶上，所以不受影響；MCP 只送 `key`，過不了閘門。程式本來就把貼上的 Cookie 原樣送出，
+  所以修在**提示與錯誤說明**：教使用者複製整串 Cookie（Network → Request Headers），3xx 明講是 SSO 閘門。
+  **尚未用真 cookie 實測整串貼上能通過**（使用者貼的值未被使用）；`_oauth2_proxy` 的壽命也未知。
+- 團隊回報疑似「架站服務的來源 IP 被鎖」。佐證／反證：同一次呼叫裡伺服器的 IMAP 與 CalDAV
+  （`/cgi-bin/cal/caldav/`，與排程端點同主機同前綴）都成功，只有 webmail 登入與排程端點失敗，
+  所以不像整台被封，較像特定路徑被擋或只對白名單 IP 放行。**未驗證**；判別法：在 NAS 上對
+  `/cgi-bin/login`、CalDAV、排程端點各打一次不帶憑證的請求，比對狀態碼（判讀表見下方）。
+  `login_cookie`／`_gate_rejected` 因此新增 401/403 →「來源 IP／存取規則被擋」的說明，並在其餘失敗訊息帶 HTTP 狀態，
+  不再把 IP 被擋誤報成「帳密可能不對」。
+- `login_cookie` 區分「被導向 SSO」與「密碼不對」；`agenda`（未分享路徑）、`others_agenda`、
+  公用行事曆、寫入共用 `_no_session_detail()`，帶出自動換失敗的原因＋手動提供 Cookie 的做法，
+  不再回「請確認帳密設定」。
+- `imap_recent_contacts`：信件缺 Date 只少了 `last`，不再記成「聯絡人池可能不完整」。
+- 已知：寫入（`_calsrv`）同樣依賴這組 session，閘門若在部署端也存在，book/update/delete 會一併失敗。
+
+- **NAS 上的判別步驟與判讀表**（**尚未取得 NAS 的實測結果**；開發機的結果是三個都 302 → `/oauth2/start`）。
+  在 NAS 上不帶任何憑證各打一次：
+
+  ```
+  curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' https://mail.gss.com.tw/cgi-bin/login
+  curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' -X PROPFIND https://mail.gss.com.tw/cgi-bin/cal/caldav/
+  curl -s -o /dev/null -w '%{http_code} %{redirect_url}\n' 'https://mail.gss.com.tw/cgi-bin/cal/calsrv/schedule/x@example.com/instances?starttime=1&endtime=2'
+  ```
+
+  | NAS 的結果 | 代表什麼 |
+  |---|---|
+  | 三個都 302 → `/oauth2/start`（同開發機） | NAS 也在 SSO 閘門後面、來源 IP 沒被鎖。webmail 路徑只能手貼整串 Cookie，「帳密自動換 session」在這個環境無解 |
+  | login、排程端點正常（200／回登入頁），CalDAV 回 401 | NAS 不經閘門（來源 IP 在白名單）。自動換 session 理論上行得通，失敗該另查（密碼被撤銷等） |
+  | 任一路徑回 403，或逾時、連線被重設 | 較像來源 IP 被伺服器層擋；若 CalDAV 也一樣才是整台被封，只有 webmail 路徑才是特定路徑被擋 |
+  | login 被擋（302／403）但 CalDAV 回 401 | 閘門或規則只涵蓋 webmail 路徑，與原始回報一致（同次呼叫 IMAP、CalDAV 成功，只有 webmail 登入與排程端點失敗） |
+
+  單一結果不能證明「IP 被某人的失效密碼觸發封鎖」——那還需要 mail 伺服器端的封鎖與驗證失敗紀錄。
+
+- 診斷與保護（回應「log 一堆 401，看不出誰失效」）：
+  - 日誌裡 `127.0.0.1` 的 `GET /mcp 401` 是容器健康檢查（每 30 秒、不帶 token），正常；真正的是
+    `172.18.0.1`（docker 閘道＝反向代理轉進來）的 `POST /mcp 401`，原本日誌看不出原因與帳號。
+  - 新增 `m2k-mcp-401`（原因、過期 token 的帳號、真實 IP）、`m2k-upstream-auth-fail`（哪個帳號被上游 401）、
+    `m2k-upstream-auth-blocked` 稽核行（stdout，不寫 auth.log）；解讀見 docs/deploy-nas.md。
+  - **保護**：同一組憑證連續被上游 401 兩次 → 暫停送出 15 分鐘（擋在 `_offload`／日曆 UI 入口，不經 `/login`）。
+    只算 401：caldav 對 401／403 都丟 `AuthorizationError`，所以看 `e.status`，403 不算。
+    實測（本機一律回 401 的假伺服器、**依序**連叫）：同一失效憑證連叫 6 次 `agenda`，帶憑證請求 6 → 2；
+    `others_agenda` 連叫 6 次的 webmail 登入 POST 6 → 1（登入失敗快取 120 秒）。
+    **限制**：工具並行，偵測到失效前同時進來的呼叫會一起送出；會記失敗、被擋的是 CalDAV、IMAP、CardDAV
+    （`others_agenda`／`find_room_slots` 不經這三者，只受登入失敗快取約束）；`/login` 驗證不計入
+    （`connect(track=False)`，它有自己的節流與 `auth.log`），所以 `m2k-upstream-auth-fail` 指的是某個 token 帶著失效密碼。
+  - 修補後的細節：登入失敗快取與 session 快取改以（帳號, 密碼指紋）為 key，別人用亂猜的密碼不能毒化或借走
+    本人的快取，連線錯誤（密碼沒送出）不快取；到期試探沒有結論（逾時、403）時放掉，不多擋一個週期；
+    `find_group` 通訊錄被 401 後立刻回錯誤，不逐一送子部門、不退回 CalDAV；日誌欄位（帳號、IP）寫入前過濾
+    空白、換行、`=`；401 日誌的健康檢查豁免也認 `::ffff:127.0.0.1`；`imap_recent_contacts` 的 Date 標頭含
+    8-bit 字元時 email 套件回 Header 物件，原寫法會讓整批聯絡人消失，已一併處理（兩層防線，都有測試）。
+  - 獨立審查後再補：IMAP 先看 RFC 5530 回應碼，沒有碼時寧可多算（只排除 abort、BAD、狀態錯誤、暫時性字眼），不靠 Mail2000 未知的措辭；
+    **殘留風險**：沒有回應碼又不像暫時性的 NO（如帳號沒開 IMAP）會被誤算成密碼失效並擋該使用者 15 分鐘，
+    靠 `m2k-upstream-auth-fail … via=imap detail=…` 事後確認；CardDAV 的 401 沒轉址就算、有轉址才比（解碼後的）路徑；
+    webmail 登入送出後被對方切斷（ConnectionError 包 ProtocolError）照常快取；`book`／`update_event`
+    的與會者健檢遇到通訊錄 401 往上丟，不再繼續往 webmail、CalDAV 各送一次；`M2KAuthRejected` 訊息自帶恢復方式；
+    webmail 登入只有「連不上」才不快取，讀取逾時（密碼已送出）照常快取。
+  - **已知、未處理**：(1) 密碼正確但排程端點一直回 302 時，`others_agenda` 每次呼叫重登一次、`_calendar_payload` 每個未分享的人各重登一次；
+    (2) 只走 webmail 登入的路徑（`others_agenda` 等）送失效密碼最多每 120 秒一次，且不觸發保護；
+    (3) `tests/test_oauth.py` 不在 CI（`.github/workflows/docker.yml` 只跑 `test_m2k.py`），`/login` 與 401 日誌的測試只在本機跑。
+  - 訊息措辭：被導向 `/oauth2/` 才說 SSO 閘門，其他轉址老實說原因不明；閘門／403 訊息保留「過期」二字，
+    讓自動換來的 session 失效時，讀取路徑照舊重新登入一次（失敗有 120 秒負快取，不會一直送密碼）。
+  - 仍是假說、未驗證：NAS 被 Mail2000 鎖 IP 是否由某人失效的密碼引起。判別仍需 mail 伺服器的封鎖／驗證失敗紀錄
+    （含失敗帳號）。**這個修正本身不會解除目前的封鎖或 SSO 閘門。**
+
 ## 2026-09-22 修正紀錄：自動換 webmail session，查同事行程免貼 Cookie，發 1.15.0
 - 實測 CalDAV 那組帳號＋應用程式專用密碼純 POST `/cgi-bin/login`（免 challenge）即換到 `key` session，
   打排程端點正常。MCP 改為：沒有明確 Cookie 時用該請求的帳密自動換、記憶體快取 10 分鐘、過期自動重換。
