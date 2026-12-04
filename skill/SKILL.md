@@ -74,7 +74,7 @@ m2k（Mail2000）行事曆工具組。**先依情境選工具**：
 ## 已知限制
 
 - 純郵件群組（distribution list，如 xxx@example.com）無法展開成員（資料源不開放）。
-- 看同事行程（`others_agenda`、`find_free_slots` 帶 attendees）走 webmail 排程端點，需要使用者提供 webmail Cookie（stdio：`M2K_COOKIE`；HTTP：`X-M2K-Cookie`；OAuth：登入頁貼上）。mail 前面有 SSO 閘門（oauth2-proxy）時，要貼**整串 Cookie**（含 `_oauth2_proxy_0`／`_1`），只貼 `key` 會被導去登入；`key` 不必貼，伺服器會拿閘門 cookie 加應用程式專用密碼自己換、過期自動重換。部署若設了 `M2K_REQUIRE_COOKIE=1`，OAuth 登入頁這欄是必填。工具回「需要 webmail Cookie」時，照它的說明請使用者提供，或改用 webmail 使用者腳本。回「SSO 閘門沒接受」「無效或已過期」代表閘門 cookie 失效，請使用者重貼。
+- 看同事行程（`others_agenda`、`find_free_slots` 帶 attendees）走 webmail 排程端點，需要使用者提供 webmail Cookie（stdio：`M2K_COOKIE`；HTTP：`X-M2K-Cookie`；OAuth：登入頁貼上）。mail 前面有 SSO 閘門（oauth2-proxy）時，要貼**整串 Cookie**（含 `_oauth2_proxy_0`／`_1`），只貼 `key` 會被導去登入；`key` 不必貼，伺服器會拿閘門 cookie 加應用程式專用密碼自己換、過期自動重換。部署若設了 `M2K_REQUIRE_COOKIE=1`，OAuth 登入頁這欄是必填；若部署端放了共用閘門通行證（`/data/gate-cookie`），使用者什麼都不用貼，失效時工具會說「請通知管理者更新」。工具回「需要 webmail Cookie」時，照它的說明請使用者提供，或改用 webmail 使用者腳本。回「SSO 閘門沒接受」「無效或已過期」代表閘門 cookie 失效，請使用者重貼；但訊息若寫「共用 SSO 閘門 Cookie」「請通知管理者」，是部署端的通行證失效，使用者自己修不了，請他轉告管理者，不要叫他重貼。
 - `find_group` 優先用 CardDAV 讀公司通訊錄的正式部門群組（應用程式專用密碼即可，需部署設
   `M2K_ADBID`）；未設或查無部門時退回「你參與過的定期會議與會者」（名單可能略舊，book 前
   讓使用者確認）。

@@ -9,6 +9,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+os.environ["M2K_GATE_COOKIE_FILE"] = "/nonexistent/gate-cookie"     # 共用閘門 cookie 檔：預設不存在，各測試自己指定
 import m2kcal
 import m2kfree
 import m2kgroup
@@ -3337,5 +3338,225 @@ finally:
     m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
 check("session_cookie(track=False) 把 track 轉給 login_cookie：登入失敗不計入保護", _guard("w7@example.com") == "")
 m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+
+
+# 31) 共用閘門通行證：部署端放一個閘門 cookie 檔，每人仍用自己的應用程式專用密碼換自己的 key
+import tempfile as _tf31
+_gdir = _tf31.mkdtemp()
+_gf = os.path.join(_gdir, "gate-cookie")
+_saved_gf = os.environ.get("M2K_GATE_COOKIE_FILE")
+os.environ["M2K_GATE_COOKIE_FILE"] = _gf
+try:
+    check("shared_gate：檔案不存在 → 空字串", m2kcal.shared_gate() == "")
+    open(_gf, "w").write("Cookie: key=K; _oauth2_proxy_0=S0; _oauth2_proxy_1=S1; dtSa=-\n")
+    check("shared_gate：從整串 Cookie 只取閘門部分（丟掉 key 與追蹤 cookie）",
+          m2kcal.shared_gate() == "_oauth2_proxy_0=S0; _oauth2_proxy_1=S1")
+    open(_gf, "w").write("_oauth2_proxy_0=NEWER")
+    check("shared_gate：檔案一更新就生效，不必重啟", m2kcal.shared_gate() == "_oauth2_proxy_0=NEWER")
+    m2kcal._audit_seen.clear()
+    _eb = _io.StringIO()
+    with _ctxlib.redirect_stderr(_eb):
+        open(_gf, "w").write("key=only-a-key")
+        _bad = m2kcal.shared_gate()
+    check("shared_gate：內容沒有閘門 cookie → 空字串，並留一行稽核給管理者", _bad == "" and "m2k-shared-gate-unusable" in _eb.getvalue())
+    open(_gf, "wb").write(b"\xff\xfe\x00\x80")
+    check("shared_gate：不是 UTF-8 → 空字串、不丟例外", m2kcal.shared_gate() == "")
+    os.remove(_gf)
+    check("shared_gate：檔案被刪 → 回到空字串（不會繼續用快取裡的舊值）", m2kcal.shared_gate() == "")
+    open(_gf, "wb").write(b"\xef\xbb\xbf_oauth2_proxy_0=BOM")
+    check("shared_gate：檔案開頭有 UTF-8 BOM（記事本存檔）也讀得到", m2kcal.shared_gate() == "_oauth2_proxy_0=BOM")
+    # 原子替換：新檔與舊檔大小、mtime 都一樣，只有 inode 不同 → 仍要重讀
+    open(_gf, "w").write("_oauth2_proxy_0=AAAA")
+    _st0 = os.stat(_gf)
+    m2kcal.shared_gate()
+    _tmp_new = _gf + ".new"
+    open(_tmp_new, "w").write("_oauth2_proxy_0=BBBB")
+    os.utime(_tmp_new, ns=(_st0.st_atime_ns, _st0.st_mtime_ns))
+    os.replace(_tmp_new, _gf)
+    check("shared_gate：同大小、同 mtime 的原子替換（inode 變）也會重讀", m2kcal.shared_gate() == "_oauth2_proxy_0=BBBB")
+    os.remove(_gf)
+    os.mkdir(_gf)                     # 讀不了的檔案（目錄在 root 下也一定開不起來）
+    m2kcal._audit_seen.clear()
+    _eb_u = _io.StringIO()
+    with _ctxlib.redirect_stderr(_eb_u):
+        _unr = m2kcal.shared_gate()
+    check("shared_gate：檔案讀不了 → 空字串，並留稽核（管理者放了卻沒生效要看得到）",
+          _unr == "" and "m2k-shared-gate-unreadable" in _eb_u.getvalue())
+    os.rmdir(_gf)
+    m2kcal._audit_seen.clear()
+    _eb_m = _io.StringIO()
+    with _ctxlib.redirect_stderr(_eb_m):
+        m2kcal.shared_gate()
+    check("shared_gate：檔案不存在是正常狀態，不留稽核", _eb_m.getvalue() == "")
+
+    # srv._cookie / srv._gate 的優先順序：自己貼的閘門 cookie ＞ 共用的；沒有閘門的手貼 Cookie 維持原樣
+    _SG = "_oauth2_proxy_0=SHARED"
+    open(_gf, "w").write(_SG)
+    _sv_saved6 = (srv._explicit_cookie, srv._auth, m2kcal.session_cookie)
+    _calls6 = []
+    def _sc6(auth, force=False, gate=""): _calls6.append((force, gate)); return "K:" + gate
+    m2kcal.session_cookie = _sc6
+    srv._auth = lambda ctx: ("u", "me@example.com", "pw")
+    try:
+        srv._explicit_cookie = lambda ctx: ""
+        check("沒貼 Cookie 但部署有共用閘門 → 用共用的換這個人自己的 key（身分仍是本人的帳密）",
+              srv._cookie(None) == "K:" + _SG and _calls6[-1] == (False, _SG) and srv._gate(None) == _SG)
+        srv._explicit_cookie = lambda ctx: "key=MINE; _oauth2_proxy_0=OWN"
+        check("自己貼了閘門 cookie → 用自己的，不用共用的",
+              srv._cookie(None) == "K:_oauth2_proxy_0=OWN" and srv._gate(None) == "_oauth2_proxy_0=OWN")
+        srv._explicit_cookie = lambda ctx: "key=ONLY"
+        _n6 = len(_calls6)
+        check("自己貼的 Cookie 沒有閘門 cookie → 原樣用（不被共用的蓋掉）、不呼叫自動換",
+              srv._cookie(None) == "key=ONLY" and len(_calls6) == _n6)
+        srv._explicit_cookie = lambda ctx: ""
+        os.remove(_gf)
+        check("共用檔被刪、也沒貼 → 單用帳密自動換（沒有閘門的環境）、gate 為空",
+              srv._cookie(None) == "K:" and _calls6[-1] == (False, "") and srv._gate(None) == "")
+
+        # HTTP Basic 模式（ctx 有 headers、沒有 OAuth token）不套用共用通行證：否則任何人帶亂打的帳密
+        # 就能借管理者的 SSO session 向 webmail 試密碼
+        open(_gf, "w").write(_SG)           # 前一段把檔案刪了，放回來
+        _http_ctx = type("C", (), {"headers": {"authorization": "Basic eDp5"}})()
+        _n6 = len(_calls6)
+        check("HTTP Basic 模式：_gate 不給共用通行證，_cookie 以空 gate 換 session",
+              srv._gate(_http_ctx) == "" and srv._cookie(_http_ctx) == "K:" and _calls6[-1][1] == "")
+        check("HTTP Basic 模式但自己帶了閘門 cookie（X-M2K-Cookie）→ 照用自己的",
+              (setattr(srv, "_explicit_cookie", lambda ctx: "_oauth2_proxy_0=OWN") or True)
+              and srv._gate(_http_ctx) == "_oauth2_proxy_0=OWN")
+        srv._explicit_cookie = lambda ctx: ""
+        _tok6 = type("T", (), {"m2k_user": "me@example.com", "m2k_pass": "pw", "m2k_cookie": ""})()
+        _sv_tok6 = srv.get_access_token
+        srv.get_access_token = lambda: _tok6
+        try:
+            check("OAuth token（即使請求也有 headers）→ 可用共用通行證",
+                  srv._gate(_http_ctx) == _SG and srv._may_use_shared_gate(_http_ctx) is True)
+        finally:
+            srv.get_access_token = _sv_tok6
+        check("stdio（ctx 沒有 headers）→ 可用共用通行證", srv._may_use_shared_gate(type("C", (), {"headers": None})()) is True)
+    finally:
+        srv._explicit_cookie, srv._auth, m2kcal.session_cookie = _sv_saved6
+
+    # 共用通行證失效：訊息由 login_cookie 產生（說「找管理者」、留一行日誌）；用真的 session_cookie 與假的 requests
+    # 走完整條路，確認各個呼叫點與負快取都顯示同一句真正的原因，而不是「Cookie 過期請重貼」
+    _SG = "_oauth2_proxy_0=SHARED"
+    open(_gf, "w").write(_SG)
+    _sv_saved7 = (srv._explicit_cookie, srv._auth)
+    srv._auth = lambda ctx: ("u", "me@example.com", "pw")
+    srv._explicit_cookie = lambda ctx: ""
+    def _dead_login():
+        m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+        m2kcal._audit_seen.clear(); m2kcal._auth_fail.clear()
+        return _install_capture_login("", [], status=302, location="https://m.example/oauth2/start?rd=x")
+    try:
+        _bi.__import__ = _dead_login()
+        _eb2 = _io.StringIO()
+        try:
+            with _ctxlib.redirect_stderr(_eb2):
+                _r_dead = srv._cookie(None)
+            _d = srv._no_session_detail()
+            check("共用閘門 cookie 失效 → 回空字串、說明是部署的共用通行證、請找管理者、與帳密無關",
+                  _r_dead == "" and "共用 SSO 閘門 Cookie" in _d and "管理者" in _d and "與你的帳密無關" in _d)
+            check("共用閘門 cookie 失效 → 日誌有一行 m2k-shared-gate-rejected（管理者據此知道該更新）",
+                  "m2k-shared-gate-rejected" in _eb2.getvalue())
+            check("共用閘門 cookie 失效 → 不計入憑證失效（不會連累這個人的 CalDAV）", not m2kcal._auth_fail)
+
+            # 重換（force）命中負快取：原因必須原樣保留、由 _cookie_refresh 丟出
+            _err_r = None
+            try: srv._cookie_refresh(None)
+            except m2kcal.M2KError as e: _err_r = e
+            check("_cookie_refresh：重換失敗丟出真正原因（含管理者），不是回空字串讓呼叫端退回舊訊息",
+                  _err_r is not None and "管理者" in str(_err_r))
+            _err_w = None
+            try: srv._cookie_refresh(None, "這次沒有寫入行事曆。")
+            except m2kcal.M2KError as e: _err_w = e
+            check("_cookie_refresh：寫入類呼叫點可附上「這次沒有寫入」", _err_w is not None and str(_err_w).endswith("這次沒有寫入行事曆。"))
+
+            # 已快取的 session 中途過期（最常見）：fetch 回「過期」→ 重換 → 顯示共用閘門失效，每個同樣過期的人都一樣
+            _bi.__import__ = _dead_login()
+            def _fetch_expired(ck, em, s_, e_): raise m2kcal.M2KError("webmail 的 SSO 閘門沒接受這組 Cookie（HTTP 302）。已失效、過期；請重貼")
+            _ctx_h = type("C", (), {"headers": None})()
+            _got, _dr = srv._others_schedule("old-cookie", ["a@x.com", "b@x.com"], dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 2), _ctx_h, fetch=_fetch_expired)
+            check("_others_schedule：重換因共用閘門失效而失敗 → 每個人都顯示『請通知管理者』，不是『請重貼 Cookie』",
+                  all("管理者" in str(v) and "重貼" not in str(v) for v in _got.values()) and len(_got) == 2)
+
+            _bi.__import__ = _dead_login()
+            _sv_pc, _sv_ck1 = m2kcal.public_calendars, srv._cookie
+            m2kcal.public_calendars = lambda ck: (_ for _ in ()).throw(m2kcal.M2KError("session 已過期"))
+            srv._cookie = lambda ctx, force=False: ("cached; key=1" if not force else _sv_ck1(ctx, force=True))
+            _pc_err = None
+            try:
+                srv._public_calendars(_ctx_h)
+            except m2kcal.M2KError as e: _pc_err = e
+            finally: m2kcal.public_calendars, srv._cookie = _sv_pc, _sv_ck1
+            check("_public_calendars：已快取的 session 過期、重換因共用閘門失效而失敗 → 說明含管理者",
+                  _pc_err is not None and "管理者" in str(_pc_err))
+
+            # 寫入路徑：Calsrv 的 refresh 失敗時，錯誤是共用閘門失效 + 沒寫入
+            _bi.__import__ = _dead_login()
+            _sv_ck2 = srv._cookie
+            srv._cookie = lambda ctx, force=False: ("cached; key=1" if not force else _sv_ck2(ctx, force=True))
+            try:
+                _cs = srv._calsrv(_ctx_h, "me@example.com")
+                _cs_err = None
+                try: _cs._refresh()
+                except m2kcal.M2KError as e: _cs_err = e
+            finally:
+                srv._cookie = _sv_ck2
+            check("_calsrv：寫入時 session 過期、重換失敗 → 說共用閘門失效並註明這次沒有寫入",
+                  _cs_err is not None and "管理者" in str(_cs_err) and "這次沒有寫入行事曆" in str(_cs_err))
+
+            # 自己貼的閘門 cookie 失效：維持原說法；共用檔存在時多提示「留空改用共用通行證」
+            srv._explicit_cookie = lambda ctx: "_oauth2_proxy_0=OWN"
+            _bi.__import__ = _dead_login()
+            _eb3 = _io.StringIO()
+            with _ctxlib.redirect_stderr(_eb3):
+                srv._cookie(None)
+            _d_own = srv._no_session_detail()
+            check("自己貼的閘門 cookie 失效 → 維持原說法（請重新複製），不推給管理者、不記共用日誌",
+                  "管理者" not in _d_own and "DevTools" in _d_own and "m2k-shared-gate-rejected" not in _eb3.getvalue())
+            check("自己貼的閘門 cookie 失效、部署有共用通行證 → 提示重新連接時把 Cookie 欄留空即可改用",
+                  "Cookie 欄留空" in _d_own)
+            os.remove(_gf)
+            _bi.__import__ = _dead_login()
+            srv._cookie(None)
+            check("自己貼的閘門 cookie 失效、部署沒有共用通行證 → 不提留空", "留空" not in srv._no_session_detail())
+        finally:
+            _bi.__import__ = _bi_orig_import
+
+        # 共用閘門有效、但「沒拿到 key」（密碼不對，或 webmail 把 session 綁在閘門身分上）：
+        # 不計入憑證失效、負快取 15 分鐘，且說明留一句給管理者
+        open(_gf, "w").write(_SG)
+        srv._explicit_cookie = lambda ctx: ""
+        _bi.__import__ = _install_capture_login("", [], status=200)
+        try:
+            m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear(); m2kcal._auth_fail.clear()
+            srv._cookie(None)
+            _d_nk = srv._no_session_detail()
+            _exp = [t for (_m, t) in m2kcal._login_fail_cache.values()]
+            check("共用閘門下沒拿到 key → 照實說密碼可能不對、且提到共用通行證與管理者，不誤報成通行證失效",
+                  "可能不對" in _d_nk and "共用 SSO 閘門通行證" in _d_nk and "已失效或過期" not in _d_nk)
+            check("共用閘門下沒拿到 key → 不計入憑證失效（否則連 CalDAV 一起被擋 15 分鐘）", not m2kcal._auth_fail)
+            check("共用閘門下沒拿到 key → 負快取約 15 分鐘（不是 2 分鐘就再送一次密碼）",
+                  len(_exp) == 1 and 800 < _exp[0] - time.time() <= 900)
+            # 對照：自己貼的閘門 cookie 下同樣沒拿到 key → 照舊計入、負快取 2 分鐘
+            srv._explicit_cookie = lambda ctx: "_oauth2_proxy_0=OWN"
+            m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear(); m2kcal._auth_fail.clear()
+            srv._cookie(None)
+            _exp2 = [t for (_m, t) in m2kcal._login_fail_cache.values()]
+            check("對照：自己貼的閘門 cookie 沒拿到 key → 計入憑證失效、負快取 2 分鐘、不提管理者",
+                  len(m2kcal._auth_fail) == 1 and len(_exp2) == 1 and _exp2[0] - time.time() <= 120
+                  and "管理者" not in srv._no_session_detail())
+        finally:
+            _bi.__import__ = _bi_orig_import
+            m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear(); m2kcal._auth_fail.clear()
+    finally:
+        srv._explicit_cookie, srv._auth = _sv_saved7
+finally:
+    if _saved_gf is None:
+        os.environ.pop("M2K_GATE_COOKIE_FILE", None)
+    else:
+        os.environ["M2K_GATE_COOKIE_FILE"] = _saved_gf
+    os.environ["M2K_GATE_COOKIE_FILE"] = "/nonexistent/gate-cookie"
+    import shutil as _sh31; _sh31.rmtree(_gdir, ignore_errors=True)
 
 print("\n全部通過 ✅")

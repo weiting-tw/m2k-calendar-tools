@@ -10,6 +10,8 @@ status: accepted
 > 因此現行做法：使用者手動貼**一次**閘門 cookie（ADR-0002 的 Cookie 管道，OAuth 模式封在 token 裡，
 > 只留 `_oauth2_proxy*`、丟掉短效的 `key`），`key` 仍由本 ADR 的機制自動換、自動重換。
 > 閘門 cookie 失效時才需重貼。部署端 `M2K_REQUIRE_COOKIE=1` 可讓 OAuth 登入頁這欄改必填。
+> 進一步：閘門通行證可由部署端共用（檔案 `M2K_GATE_COOKIE_FILE`，預設 `/data/gate-cookie`），使用者免貼；
+> 共用的只有通行證，每人仍用自己的應用程式專用密碼換自己的 `key`，讀寫皆為本人身分。
 > 正文是 1.15.0 當時的決策，保留不改。
 
 ADR-0002 讓查同事行程改用 webmail Cookie 透傳，但要使用者手動從瀏覽器複製、且短效常過期。

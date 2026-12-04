@@ -81,8 +81,10 @@ DEFAULT_CLIENTS_PATH = os.environ.get("M2K_OAUTH_CLIENTS") or os.path.join(ROOT,
 # ---------- token 加解密（憑證只存在於 token 密文內） ----------
 def require_cookie() -> bool:
     """環境變數 M2K_REQUIRE_COOKIE 為真值時，登入頁的 webmail Cookie 欄位改成必填
-    （mail 前面有 SSO 閘門、整個部署都要靠它換 webmail session 的環境）。每次請求現讀，改了不用重編。"""
-    return os.environ.get("M2K_REQUIRE_COOKIE", "").strip().lower() in ("1", "true", "yes", "on")
+    （mail 前面有 SSO 閘門、整個部署都要靠它換 webmail session 的環境）。每次請求現讀，改了不用重編。
+    部署端已提供共用閘門 cookie（m2kcal.shared_gate）時不必每人貼，這個設定就不生效。"""
+    return (os.environ.get("M2K_REQUIRE_COOKIE", "").strip().lower() in ("1", "true", "yes", "on")
+            and not m2kcal.shared_gate())
 
 
 class TokenCrypto:
@@ -259,7 +261,9 @@ class M2KOAuthProvider:
                             + '<p class="note">只需貼一次；閘門 Cookie 失效或過期時，重新連接再貼即可。</p>')
         else:
             cookie_block = ('<details><summary class="note" style="cursor:pointer">'
-                            '選填：webmail Cookie（要查同事行程才需要）</summary>'
+                            + ('選填：自己的 webmail Cookie（此部署已提供共用通行證，通常不用貼）'
+                               if m2kcal.shared_gate() else '選填：webmail Cookie（要查同事行程才需要）')
+                            + '</summary>'
                             + howto + textarea.format(req="")
                             + '<p class="note">閘門 Cookie 失效或過期時，重新連接再貼一次即可。</p></details>')
         return f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">

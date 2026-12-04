@@ -2,6 +2,22 @@
 
 最後更新：2026-09-21（使用者腳本合併 + 他人行事曆走排程端點）
 
+## 2026-12-04（深夜）部署端共用閘門通行證（1.25.0）
+- 一般使用者貼 Cookie 太難：管理者把整串 Cookie 存成 `/data/gate-cookie`（`M2K_GATE_COOKIE_FILE`），`m2kcal.shared_gate()` 只取
+  `_oauth2_proxy*`（依 mtime／size 快取，檔案一改就生效）。**只共用通行證**，每人仍用自己的應用程式專用密碼換自己的 key，
+  讀寫都是本人身分——不能共用「查找身份」，否則 book／update 會以該人身分建會議。
+- 優先順序：自己貼的閘門 cookie ＞ 共用的；貼了沒有閘門 cookie 的舊式 Cookie 仍原樣用。有共用檔時 `M2K_REQUIRE_COOKIE` 不生效。
+- 共用通行證失效（帶了閘門 cookie 仍被導去 SSO）→ 由 `login_cookie` 產生訊息「請通知管理者更新」並留日誌 `m2k-shared-gate-rejected`；
+  session 過期後重換的呼叫點（他人行程、公用行事曆、寫入）用 `_cookie_refresh` 把這個原因原樣丟出，不退回「請重貼 Cookie」。
+  自己貼的失效維持原說法，有共用檔時多提示「重新連接時 Cookie 欄留空即可改用共用通行證」。
+- 共用通行證只給 OAuth 登入與 stdio（`_may_use_shared_gate`）；HTTP Basic 不套用，免得陌生人借管理者 SSO session 試密碼。
+- 共用閘門下登入「沒拿到 key」不計入憑證失效（可能是 session 綁閘門身分，計了會連 CalDAV 一起擋），負快取拉長到 15 分鐘。
+- 檔案簽章含 inode／ctime（原子替換同大小也重讀）、吃 BOM、讀不了留 `m2k-shared-gate-unreadable`。
+- 實測注意：對 mail 伺服器用 curl 預設 UA 一律 410（機器人過濾），要帶瀏覽器 UA 才看得到閘門的 302；
+  帶瀏覽器 UA 時登入入口、排程端點、寫入用的 calsrv API 全部被同一道閘門擋。
+- 未驗證：Mail2000 登入是否綁閘門身分（A 的通行證＋B 的應用程式專用密碼）——先前實測是同一人；需第二位使用者實測。
+  共用通行證在伺服器端實際壽命（瀏覽器端標 7 天）。
+
 ## 2026-12-04（晚）閘門 cookie 貼一次、key 自動續；登入頁 Cookie 欄位可設為必填（1.24.0）
 - 真實登入（Entra 免密碼＋數字核准）後實測：閘門只多兩個 cookie `_oauth2_proxy_0／_1`（瀏覽器端效期 7 天，
   伺服器端實際撐多久**尚未量測**）；Mail2000 另有一層 SAML 才發 `key`（session cookie）。

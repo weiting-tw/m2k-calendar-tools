@@ -111,6 +111,7 @@ Docker Hub、有新版就自動拉取並重建容器（資料在 volume，不受
 | 全面撤銷 | 刪掉 volume 裡的 `bridge-key` 後重啟（換金鑰＝所有已發 token 立即失效） |
 | 個人撤銷 | 使用者到 webmail 撤銷該應用程式專用密碼即可 |
 | 看記錄 | `docker compose logs -f`（uvicorn access log） |
+| （選配）共用閘門通行證 | mail 前面有 SSO 閘門時，把管理者已登入瀏覽器的整串 Cookie（DevTools → Network → Request Headers → Cookie）存進 volume 的 `gate-cookie`（容器內 `/data/gate-cookie`，`M2K_GATE_COOKIE_FILE` 可改），擁有者設容器使用者（UID 10001）、權限 600。伺服器只取其中的 `_oauth2_proxy*`，每人仍用自己的應用程式專用密碼換自己的 key，所以不用每個人貼 Cookie。更新＝覆寫檔案（或寫新檔再 `mv` 蓋過去），立即生效、不必重啟。只對 OAuth 登入的使用者生效，HTTP（Basic）模式不套用。失效時日誌出現 `m2k-shared-gate-rejected`，使用者會看到「請通知管理者更新」；檔案讀不了（權限不對、不是文字檔）會有 `m2k-shared-gate-unreadable`，沒有閘門 cookie 則是 `m2k-shared-gate-unusable`；瀏覽器端效期標示 7 天，實際請以日誌為準。有這個檔案時下一列的 `M2K_REQUIRE_COOKIE` 不生效 |
 | （選配）OAuth 登入頁的 webmail Cookie 必填 | 環境變數 `M2K_REQUIRE_COOKIE=1`（`true`／`yes`／`on` 亦可）。mail 前面有 SSO 閘門的部署用：使用者連接時必須貼含 `_oauth2_proxy_*` 的 Cookie，否則查同事行程一律被閘門擋；沒貼或貼的沒有閘門 cookie 會在登入頁當場退回。不設＝選填。改了要重建容器 |
 | （選配）全公司人名搜尋 | webmail 匯出公司通訊錄 CSV/vCard 放進容器可讀路徑，環境變數 `M2K_DIRECTORY_FILE` 指向它 |
 
