@@ -1558,12 +1558,12 @@ SCHED_PATH = "/cgi-bin/cal/calsrv/schedule/"
 MAX_SCHED_PEOPLE = 30          # 一人一支請求，一次最多查幾人
 REPLY_ZH = {0: "未回覆", 1: "已接受", 2: "已拒絕", 3: "暫定"}   # attendee_reply_status（實機樣本推得）
 COOKIE_HOWTO = ("從已登入的 webmail 頁面開 DevTools → Network → 點任一個對 mail.gss.com.tw 的請求 → "
-                "Request Headers → 複製『整串』Cookie 的值（要含 key 與 _oauth2_proxy_0／_oauth2_proxy_1 等分段 cookie，"
-                "不能只抄 key）")
+                "Request Headers → 複製『整串』Cookie 的值（要含 _oauth2_proxy_0／_oauth2_proxy_1 等 SSO 閘門 cookie，"
+                "只抄 key 不行；key 本身不用，伺服器會用應用程式專用密碼自己換新的）")
 NO_COOKIE_HINT = ("查他人行事曆需要 webmail 登入狀態（排程端點不吃 CalDAV 密碼；mail 前面有 SSO 閘門，"
                   "只帶 key 會被導去 /oauth2/start）。" + COOKIE_HOWTO + "：\n"
                   "  stdio 模式：設環境變數 M2K_COOKIE；HTTP 模式：請求帶 X-M2K-Cookie 標頭；\n"
-                  "  OAuth 模式：重新連接時在登入頁貼上。Cookie 為短效，過期需重貼。\n"
+                  "  OAuth 模式：重新連接時在登入頁貼上。閘門 Cookie 失效或過期時需重貼。\n"
                   "或改用 webmail「m2k 助手」使用者腳本的「查看與會者空檔」。")
 
 
@@ -1624,7 +1624,8 @@ def parse_schedule(data, who):
     import json
     code = int(data.get("rspCode") or 0)
     if code == -100:   # Invalid Session（實測）：cookie 壞了或過期
-        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie（含 key= 與 _oauth2_proxy_*）。")
+        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie"
+                       "（要含 _oauth2_proxy_*；沒有 SSO 閘門的環境才需要 key=）。")
     if code == -102:   # 實測：查無帳號時 rspMsg 為空；路徑打錯時 rspMsg 是 "unknown request."
         msg = (data.get("rspMsg") or "").strip()
         raise M2KError(f"查無此帳號：{who}" if not msg else f"排程端點拒絕請求（{msg}）")
@@ -1667,7 +1668,7 @@ def parse_schedule(data, who):
 # 這讓「查他人行事曆」不必再手動貼 cookie——用已設定的同一組憑證即可，風險不變（單一用途、可撤銷）。
 _LOGIN_PATH = "/cgi-bin/login"
 _SESSION_TTL = 600            # 換到的 cookie 快取 10 分鐘，避免每次呼叫都重登
-_session_cache = {}           # (帳號, 密碼指紋) -> (cookie_str, expiry_epoch)
+_session_cache = {}           # (帳號, 密碼指紋, 閘門 cookie 指紋) -> (cookie_str, expiry_epoch)
 _session_lock = threading.Lock()
 # 登入失敗也快取一小段時間：SSO 閘門擋著時每次工具呼叫都再 POST 一次密碼毫無意義，
 # 還會讓共用的來源 IP 白白多一筆登入請求（force 也一樣——剛失敗就強制重登只會再失敗）
@@ -1675,17 +1676,45 @@ _LOGIN_FAIL_TTL = 120
 _login_fail_cache = {}        # (帳號, 密碼指紋) -> (錯誤訊息, expiry_epoch)
 
 
-def login_cookie(auth):
-    """POST /cgi-bin/login 換 webmail session。回 'key=<值>' 字串；失敗丟 M2KError。"""
+_GATE_COOKIE_NAME = re.compile(r"_oauth2_proxy(_\d+)?")
+# RFC 6265 的 cookie-octet：ASCII、無空白／引號／逗號／分號／反斜線。貼上時夾到全形分號之類，
+# 值就會含不合法字元（送出時才丟 UnicodeEncodeError），所以挑的時候就擋掉
+_COOKIE_VALUE = re.compile(r"[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]+")
+
+
+def gate_cookie(raw):
+    """從貼上的整串 Cookie 挑出 SSO 閘門（oauth2-proxy）的 session cookie，沒有回空字串。
+    其餘都丟掉：key 短效，伺服器會用應用程式專用密碼自己換新的；_oauth2_proxy_csrf 只活 15 分鐘、
+    登入完就沒用。"""
+    raw = (raw or "").strip()
+    if raw.lower().startswith("cookie:"):
+        raw = raw[7:]
+    pairs = []
+    for part in raw.split(";"):
+        name, sep, val = part.strip().partition("=")
+        if sep and _GATE_COOKIE_NAME.fullmatch(name) and _COOKIE_VALUE.fullmatch(val):
+            pairs.append(f"{name}={val}")
+    return "; ".join(pairs)
+
+
+def login_cookie(auth, gate="", track=True):
+    """POST /cgi-bin/login 換 webmail session。回可直接當 Cookie 標頭送的字串：
+    有 gate（使用者貼的 _oauth2_proxy* 閘門 cookie）就是 '<gate>; key=<值>'，否則 'key=<值>'。
+    閘門 cookie 要跟著登入請求一起送，否則請求在驗證密碼之前就被導去 SSO；失敗丟 M2KError。
+    track：Mail2000 回「沒拿到 session」（多半是密碼不對）算一次憑證失效、拿到 key 算成功，與 CalDAV 共用
+    同一個計數（有閘門 cookie 時錯的密碼才送得到 Mail2000，不計的話撤銷的密碼會每 2 分鐘送一次）；
+    OAuth /login 傳 False。"""
     import requests
     url, user, pwd = auth
+    headers = {"User-Agent": "Mozilla/5.0 (m2k-calendar)",
+               "Referer": M2K_BASE + _LOGIN_PATH + "?index=1&lang=tw"}
+    if gate:
+        headers["Cookie"] = gate
     try:
         sess = requests.Session()
         resp = sess.post(M2K_BASE + _LOGIN_PATH,
                          data={"USERID": user, "PASSWD": pwd, "lang": "tw"},
-                         headers={"User-Agent": "Mozilla/5.0 (m2k-calendar)",
-                                  "Referer": M2K_BASE + _LOGIN_PATH + "?index=1&lang=tw"},
-                         timeout=30, allow_redirects=False)
+                         headers=headers, timeout=30, allow_redirects=False)
     except requests.RequestException as err:
         e = M2KError(f"webmail 登入連線失敗：{err}")
         # 連不上（密碼還沒送出）：session_cookie 不快取這種失敗。讀取逾時不算——那時密碼已經送出去了
@@ -1693,35 +1722,49 @@ def login_cookie(auth):
         from urllib3.exceptions import ProtocolError
         e.transient = (isinstance(err, requests.ConnectionError)
                        and not isinstance(err.args[0] if err.args else None, ProtocolError))
+        if track:
+            release_probe(user, pwd)
         raise e
     key = sess.cookies.get("key")
     if not key:
+        # 3xx／401／403 是閘門或存取規則，與密碼對錯無關，不算憑證失效（只放掉試探名額）
+        if track and (300 <= resp.status_code < 400 or resp.status_code in (401, 403)):
+            release_probe(user, pwd)
         loc = resp.headers.get("Location", "")
         if 300 <= resp.status_code < 400 and loc:
             from urllib.parse import urlparse
             path = urlparse(loc).path or loc
             if path.startswith("/oauth2/"):
                 # 實測：被轉去 oauth2-proxy 發生在驗證密碼之前，換不到跟密碼對錯無關
+                if gate:
+                    raise M2KError(f"webmail 的 SSO 閘門沒接受貼上的 Cookie（登入入口被導向 {path}）："
+                                   "閘門 session 已失效或過期，與帳號或密碼對錯無關；" + COOKIE_HOWTO + "。")
                 raise M2KError(f"webmail 登入入口被導向 {path}（SSO 閘門），"
-                               "無法用帳密自動換 session；與帳號或密碼對錯無關。")
+                               "無法用帳密自動換 session，需要先提供 SSO 閘門的 Cookie；"
+                               "與帳號或密碼對錯無關。" + COOKIE_HOWTO + "。")
             # 其他轉址不知道是什麼（Mail2000 錯誤密碼時是否也 302 回登入頁沒有紀錄），不下結論
             raise M2KError(f"webmail 登入被導向 {path}（HTTP {resp.status_code}），沒拿到 session；"
                            "原因不明，可能是登入流程改了，也可能是帳密不對。")
         if resp.status_code in (401, 403):
             raise M2KError(f"webmail 登入被拒（HTTP {resp.status_code}）：多半是這台伺服器的來源 IP "
                            "或存取規則被擋，不是密碼錯。")
+        if track:
+            record_auth_failure(user, pwd, via="weblogin")
         raise M2KError(f"webmail 登入沒拿到 session（HTTP {resp.status_code}；"
                        "帳號或應用程式專用密碼可能不對）。")
-    return f"key={key}"
+    if track:
+        record_auth_ok(user, pwd)
+    return f"{gate}; key={key}" if gate else f"key={key}"
 
 
-def session_cookie(auth, force=False):
-    """取一個可用的 webmail cookie（帶快取）。auth=(url,user,pwd)；缺 user/pwd 回空字串。"""
+def session_cookie(auth, force=False, gate="", track=True):
+    """取一個可用的 webmail cookie（帶快取）。auth=(url,user,pwd)；缺 user/pwd 回空字串。
+    gate＝使用者貼的 SSO 閘門 cookie（見 gate_cookie），快取與登入失敗負快取都連它一起算指紋。"""
     if not auth or not auth[1] or not auth[2]:
         return ""
     # key 含密碼指紋：HTTP 模式任何人都能帶 Basic 標頭，只用帳號當 key 的話，
     # 別人用亂打的密碼就能毒化（登入失敗快取）或借走（session 快取）受害者的快取
-    key = _cred_key(auth[1], auth[2])
+    key = _cred_key(auth[1], auth[2]) + (hashlib.sha256(gate.encode("utf-8")).hexdigest()[:16] if gate else "",)
     now = time.time()
     with _session_lock:
         bad = _login_fail_cache.get(key)
@@ -1732,7 +1775,7 @@ def session_cookie(auth, force=False):
             if hit and hit[1] > now:
                 return hit[0]
     try:
-        ck = login_cookie(auth)      # 不在鎖內做網路呼叫
+        ck = login_cookie(auth, gate, track)      # 不在鎖內做網路呼叫
     except M2KError as err:
         if not getattr(err, "transient", False):     # 連線錯誤沒送出密碼，不必快取
             with _session_lock:
@@ -1820,7 +1863,8 @@ def public_calendars(cookie):
     data = _feeds_json(cookie, PUBLIC_FEEDS)
     code = int(data.get("rspCode") or 0)
     if code == -100:
-        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie（含 key= 與 _oauth2_proxy_*）。")
+        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie"
+                       "（要含 _oauth2_proxy_*；沒有 SSO 閘門的環境才需要 key=）。")
     if code != 0:
         raise M2KError(f"公用行事曆清單回 rspCode {code} {data.get('rspMsg') or ''}".rstrip())
     return [{"id": str(c["id"]), "name": str(c.get("display_name") or c["id"])}

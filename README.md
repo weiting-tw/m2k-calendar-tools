@@ -126,11 +126,18 @@ python3 src/m2kgroup.py expand --abid <ABID> --dirid <DIRID> --as-attendees
 （`M2K_USER`/`M2K_PASS`，OAuth 則是登入時輸入的那組）向 `/cgi-bin/login` 自動換一個 webmail
 session，換到的 cookie 只在記憶體快取（預設 10 分鐘）、不落地。因此 CalDAV 設好，查同事行程就能用。
 
-進階：想用別的登入身分、或自動換失敗要手動覆蓋時，可自行提供 `key` cookie
-（已登入瀏覽器 DevTools → Application → Cookies → mail.gss.com.tw → `key`）：
-- stdio：`.env` 設 `M2K_COOKIE="key=<值>"`。
-- HTTP：每個請求帶 `X-M2K-Cookie: key=<值>` 標頭。
-- OAuth：連接時登入頁展開「選填：webmail Cookie」貼上。
+**mail 前面有 SSO 閘門（oauth2-proxy）時**，上面「自動換」要先過閘門：需要**貼一次閘門 cookie**
+（`_oauth2_proxy_0`／`_oauth2_proxy_1`；已登入瀏覽器 DevTools → Network → 任一對 mail.gss.com.tw 的請求
+→ Request Headers → 複製整串 Cookie）。`key` 不用貼——伺服器只取閘門部分，帶著它用應用程式專用密碼
+自己換 `key`、過期自動重換。閘門 cookie 本身失效或過期時工具會明講，重貼即可
+（瀏覽器端標示效期 7 天，伺服器端實際撐多久尚未量測）。
+- stdio：`.env` 設 `M2K_COOKIE="<整串 Cookie>"`。
+- HTTP：每個請求帶 `X-M2K-Cookie: <整串 Cookie>` 標頭。
+- OAuth：連接時在登入頁貼上。部署端設環境變數 `M2K_REQUIRE_COOKIE=1`，這個欄位就改成必填
+  （沒貼或貼的沒有 `_oauth2_proxy_*` 會當場退回）；不設則維持選填。
+
+沒有閘門的環境，或要用別的登入身分、手動覆蓋時，也可只貼 `key` cookie
+（DevTools → Application → Cookies → mail.gss.com.tw → `key`），會原樣使用、不自動重換。
 
 自動換或手動 cookie 過期時工具會自己重換一次；連自動登入都失敗（帳密不對）才會回錯誤說明，
 此時 `find_free_slots` 退回只算「對方已分享給你的行事曆」，或改用 webmail 使用者腳本。

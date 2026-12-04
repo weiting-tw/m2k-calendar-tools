@@ -2,6 +2,21 @@
 
 最後更新：2026-09-21（使用者腳本合併 + 他人行事曆走排程端點）
 
+## 2026-12-04（晚）閘門 cookie 貼一次、key 自動續；登入頁 Cookie 欄位可設為必填（1.24.0）
+- 真實登入（Entra 免密碼＋數字核准）後實測：閘門只多兩個 cookie `_oauth2_proxy_0／_1`（瀏覽器端效期 7 天，
+  伺服器端實際撐多久**尚未量測**）；Mail2000 另有一層 SAML 才發 `key`（session cookie）。
+  **只帶 `_oauth2_proxy_*`、用應用程式專用密碼 POST `/cgi-bin/login` 換得到 `key`，排程端點 rspCode=0。**
+- 做法：`m2kcal.gate_cookie` 只取 `_oauth2_proxy*`；`login_cookie(auth, gate)` 把它跟著登入請求送出，回傳
+  `<gate>; key=…`；`session_cookie` 快取與失敗負快取連閘門指紋一起算；`m2k_mcp_server._cookie` 有閘門 cookie
+  就自動換 key（過期重換），沒有才原樣用貼的 Cookie；book／update_event／find_group 的健檢同樣帶閘門。
+- 登入頁：環境變數 `M2K_REQUIRE_COOKIE=1` 時 Cookie 欄位必填、沒有 `_oauth2_proxy_*` 當場退回；有貼就用日後
+  同一條路驗證（自動換 key 再查自己），token 只封閘門 cookie（約 5.5 KB，token 約 7.6 KB；實測部署用的
+  反向代理收 8.3 KB 的 Authorization 標頭仍放行）。預設仍是選填。
+- 自動換 key 失敗時（或 HTTP 只帶 X-M2K-Cookie、沒有 Basic 拿不到帳密），若貼的整串裡還有 `key`，退回原樣使用——與舊做法一致；OAuth token 只封閘門部分，沒有 key 可退。
+- webmail 登入也計入憑證失效保護（`via=weblogin`，與 CalDAV 共用計數）：有閘門 cookie 後錯的密碼才送得到 Mail2000，撤銷的密碼不能每 2 分鐘送一次。只計「200 沒拿到 key」；被閘門導走（3xx）、401／403、連線錯誤都不計（只放掉試探名額）。OAuth `/login` 驗證不計（`track=False`）。
+- `gate_cookie` 只收合法 cookie 值（ASCII、無空白／引號／分號）：貼上夾到全形分號時整段丟掉，不再等送出時才丟 UnicodeEncodeError。
+- 未驗證：閘門 session 伺服器端壽命；從 NAS 出口 IP 用同一組閘門 cookie 是否通過（只在開發機測過）。
+
 ## 2026-12-04 修正紀錄：自動換 session 失敗要說真正原因；缺 Date 的信不再誤報
 - 實測（從開發機）`mail.gss.com.tw` 的 `/`、`/cgi-bin/login`、排程端點全部 302 → `/oauth2/start`，
   連帶假帳密、假 `key` cookie 也一樣——**1.15.0 的「帳密自動換 session」在該環境已失效**，

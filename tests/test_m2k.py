@@ -762,7 +762,7 @@ if srv:
         else: os.environ["M2K_COOKIE"] = _orig[4]
     _saved = os.environ.pop("M2K_COOKIE", None)
     _oc = (m2kcal.session_cookie, m2kcal.creds)
-    m2kcal.session_cookie = lambda auth, force=False: ""   # 模擬自動登入也拿不到 cookie
+    m2kcal.session_cookie = lambda auth, force=False, gate="": ""   # 模擬自動登入也拿不到 cookie
     m2kcal.creds = lambda: ("u", "user", "pw")
     m2kcal._session_cache.clear()
     try:
@@ -776,7 +776,7 @@ if srv:
     # 且不再叫人「請確認帳密設定」（帳密同時間才剛用在 CalDAV/IMAP，方向是錯的）
     _saved = os.environ.pop("M2K_COOKIE", None)
     _oc = (m2kcal.session_cookie, m2kcal.creds)
-    def _sso_login(auth, force=False):
+    def _sso_login(auth, force=False, gate=""):
         raise m2kcal.M2KError("登入入口被導向 /oauth2/start（疑似 SSO）")
     m2kcal.session_cookie = _sso_login
     m2kcal.creds = lambda: ("u", "user", "pw")
@@ -1810,7 +1810,7 @@ if srv:
     m2kcal.connect = lambda auth: object()
     m2kcal.pick_calendar = lambda p, name=None: _NativeBackedCal()
     m2kcal.creds = lambda: ("u", "me@example.com", "pw")
-    srv._vet_note = lambda auth, attendees: ([], [])
+    srv._vet_note = lambda auth, attendees, gate="": ([], [])
     srv._calsrv = lambda ctx, me: m2knative.Calsrv("key=T", send=_fk, me=me)
     def _no_net(*a, **k): raise AssertionError("測試不該打到真的 calsrv")
     m2knative._send = _no_net
@@ -2158,7 +2158,7 @@ if srv:
     m2kcal.connect = lambda auth: object()
     m2kcal.pick_calendar = lambda p, name=None: _NativeBackedCal2()
     m2kcal.creds = lambda: ("u", "me@example.com", "pw")
-    srv._vet_note = lambda auth, attendees: ([], [])
+    srv._vet_note = lambda auth, attendees, gate="": ([], [])
     srv._calsrv = lambda ctx, me: m2knative.Calsrv("key=T", send=_fk, me=me)
     m2knative._send = _no_net
     try:
@@ -2249,7 +2249,7 @@ if srv:
     m2kcal.connect = lambda auth: object()
     m2kcal.pick_calendar = lambda p, name=None: _NativeBackedCal()
     m2kcal.creds = lambda: ("u", "me@example.com", "pw")
-    srv._vet_note = lambda auth, attendees: ([], [])
+    srv._vet_note = lambda auth, attendees, gate="": ([], [])
     srv._calsrv = lambda ctx, me: m2knative.Calsrv("key=T", send=_fk, me=me)
     m2knative._send = _no_net
     try:
@@ -3034,7 +3034,7 @@ if srv:
     # book／update 的與會者健檢：通訊錄 401 要往上丟（不然接著又往 webmail、CalDAV 各送一次），其他錯誤照舊降級
     _saved_vn = (srv._dir_groups, srv._missing_accounts)
     _after = []
-    srv._missing_accounts = lambda auth, att: (_after.append(1), ([], True))[1]
+    srv._missing_accounts = lambda auth, att, gate="": (_after.append(1), ([], True))[1]
     def _raiser(exc): return lambda auth: (_ for _ in ()).throw(exc)
     try:
         srv._dir_groups = _raiser(m2kcal.M2KAuthRejected("讀公司通訊錄失敗（CardDAV 回 401）。" + m2kcal.AUTH_REJECTED_HINT))
@@ -3058,8 +3058,9 @@ if srv:
     m2kcal.session_cookie = lambda *a, **k: _sent.append("session") or "key=x"
     m2kcal.fetch_schedule = lambda *a, **k: _sent.append("schedule")
     try:
-        _rb = srv.book("e2e", "2026-12-10 10:00", attendees=["a@example.com"], ctx=object())
-        _ru = srv.update_event("UID-1", add_attendees=["a@example.com"], ctx=object())
+        _c0 = type("C", (), {"headers": None})()     # 像真的 Context：有 headers 屬性（stdio 沒有）
+        _rb = srv.book("e2e", "2026-12-10 10:00", attendees=["a@example.com"], ctx=_c0)
+        _ru = srv.update_event("UID-1", add_attendees=["a@example.com"], ctx=_c0)
     finally:
         srv._auth, srv._dir_groups, m2kcal.connect, m2kcal.session_cookie, m2kcal.fetch_schedule = _saved_e2e
     check("book／update_event：通訊錄 401 → 回錯誤並帶恢復方式，沒有任何請求往 webmail／CalDAV 送",
@@ -3080,5 +3081,261 @@ if srv:
     finally:
         srv._auth = _srv_auth; _lg.removeHandler(_h)
     check("_offload：工具丟 M2KError → 回「錯誤：…」且不記成非預期例外", _ro == "錯誤：查到一半被拒絕" and _h.n == 0)
+
+
+# 30) SSO 閘門 cookie：貼一次，key 由伺服器用應用程式專用密碼自己換
+check("gate_cookie 只取 _oauth2_proxy／_oauth2_proxy_N，key 與追蹤 cookie 都丟掉",
+      m2kcal.gate_cookie("key=K1; _oauth2_proxy_0=A; _oauth2_proxy_1=B; dtSa=-") == "_oauth2_proxy_0=A; _oauth2_proxy_1=B")
+check("gate_cookie 認 Cookie: 前綴、單一 _oauth2_proxy、換行與多餘空白",
+      m2kcal.gate_cookie("Cookie:  _oauth2_proxy=Z ;\n key=K") == "_oauth2_proxy=Z")
+check("gate_cookie 不收 _oauth2_proxy_csrf、空值、名字只是前綴相同的 cookie",
+      m2kcal.gate_cookie("_oauth2_proxy_csrf=x; _oauth2_proxy_0=; _oauth2_proxy_evil=y; my_oauth2_proxy=z") == "")
+check("gate_cookie 沒有閘門 cookie／空字串／None → 空字串",
+      m2kcal.gate_cookie("key=K") == "" and m2kcal.gate_cookie("") == "" and m2kcal.gate_cookie(None) == "")
+
+class _FakeSessCap:
+    """像 _FakeSess，但記下 post 帶的標頭，確認閘門 cookie 真的跟著登入請求送出。"""
+    def __init__(self, cookies, resp, seen): self.cookies, self._resp, self._seen = cookies, resp, seen
+    def post(self, url, data=None, headers=None, **k):
+        self._seen.append(dict(headers or {})); return self._resp
+
+def _install_capture_login(keyval, seen, status=200, location=""):
+    import types
+    fake_requests = types.SimpleNamespace(
+        Session=lambda: _FakeSessCap({"key": keyval} if keyval else {}, _FakeResp(status, location), seen),
+        RequestException=Exception)
+    real_import = _bi_orig_import
+    def fake_import(name, *a, **k):
+        return fake_requests if name == "requests" else real_import(name, *a, **k)
+    return fake_import
+
+_G = "_oauth2_proxy_0=A; _oauth2_proxy_1=B"
+_seen_h = []
+_bi.__import__ = _install_capture_login("SESS9", _seen_h)
+try:
+    _ck_g = m2kcal.login_cookie(("url", "me@x", "pw"), _G)
+    _ck_n = m2kcal.login_cookie(("url", "me@x", "pw"))
+finally:
+    _bi.__import__ = _orig_import
+check("login_cookie 帶閘門 cookie：登入請求的 Cookie 標頭就是閘門 cookie", _seen_h[0].get("Cookie") == _G)
+check("login_cookie 帶閘門 cookie：回傳「閘門 cookie; key=」，可直接當 Cookie 標頭", _ck_g == _G + "; key=SESS9")
+check("login_cookie 沒閘門 cookie：不送 Cookie 標頭、回傳維持 key=<值>",
+      "Cookie" not in _seen_h[1] and _ck_n == "key=SESS9")
+
+_bi.__import__ = _install_capture_login("", [], status=302, location="https://m.example/oauth2/start?rd=x")
+try:
+    _msg_g = _msg_n = ""
+    try: m2kcal.login_cookie(("url", "me@x", "pw"), _G)
+    except m2kcal.M2KError as e: _msg_g = str(e)
+    try: m2kcal.login_cookie(("url", "me@x", "pw"))
+    except m2kcal.M2KError as e: _msg_n = str(e)
+finally:
+    _bi.__import__ = _orig_import
+check("貼了閘門 cookie 還是被導去 SSO：說是貼的 cookie 失效或過期、與帳密無關、不怪密碼",
+      "沒接受貼上的 Cookie" in _msg_g and "過期" in _msg_g and "無關" in _msg_g and "可能不對" not in _msg_g)
+check("沒貼閘門 cookie 被導去 SSO：明說需要先提供閘門 Cookie 並附做法",
+      "需要先提供 SSO 閘門的 Cookie" in _msg_n and "DevTools" in _msg_n)
+
+# session_cookie 的快取與失敗負快取都連閘門 cookie 一起算：換一組閘門 cookie 立刻重登，不吃到舊的
+_cnt = []
+_bi.__import__ = _install_capture_login("SESS9", _cnt)
+try:
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+    _a = ("url", "me@x", "pw")
+    m2kcal.session_cookie(_a, gate=_G); m2kcal.session_cookie(_a, gate=_G)
+    _n_same = len(_cnt)
+    m2kcal.session_cookie(_a, gate="_oauth2_proxy_0=OTHER")
+    _n_other = len(_cnt)
+    m2kcal.session_cookie(_a)
+    _n_none = len(_cnt)
+finally:
+    _bi.__import__ = _orig_import
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+check("session_cookie 同一組閘門 cookie 有快取（只登入一次）", _n_same == 1)
+check("session_cookie 換一組閘門 cookie 或不帶閘門 → 各自重登，不共用快取", _n_other == 2 and _n_none == 3)
+
+_neg_posts = []
+_bi.__import__ = _install_capture_login("", _neg_posts, status=302, location="https://m.example/oauth2/start")
+try:
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+    for _g in (_G, _G):
+        try: m2kcal.session_cookie(("url", "me@x", "pw"), gate=_g)
+        except m2kcal.M2KError: pass
+    _neg_same = len(m2kcal._login_fail_cache) if len(_neg_posts) == 1 else -1     # 同一組失效的閘門 cookie 第二次沒再送密碼
+    _bi.__import__ = _install_capture_login("SESS9", [])
+    _ck_fresh = m2kcal.session_cookie(("url", "me@x", "pw"), gate="_oauth2_proxy_0=NEW")
+finally:
+    _bi.__import__ = _orig_import
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+check("閘門 cookie 失效的負快取只記在那一組上：重貼新的閘門 cookie 不受 120 秒負快取影響",
+      _neg_same == 1 and _ck_fresh == "_oauth2_proxy_0=NEW; key=SESS9")
+
+# srv._cookie：貼的 Cookie 含閘門 cookie → 只拿閘門部分去換 key；沒有 → 原樣用；沒貼 → 單用帳密
+_sv_saved = (srv._explicit_cookie, srv._auth, m2kcal.session_cookie)
+_sc_calls = []
+srv._auth = lambda ctx: ("u", "me@example.com", "pw")
+m2kcal.session_cookie = lambda auth, force=False, gate="": (_sc_calls.append((force, gate)), "NEWKEY")[1]
+try:
+    srv._explicit_cookie = lambda ctx: "key=OLD; _oauth2_proxy_0=A; _oauth2_proxy_1=B; dtSa=-"
+    _c1 = srv._cookie(None); _c2 = srv._cookie(None, force=True)
+    check("srv._cookie：貼了含閘門 cookie 的整串 → 用閘門部分自動換 key，不拿貼上來的舊 key 用",
+          _c1 == "NEWKEY" and _sc_calls[0] == (False, _G))
+    check("srv._cookie：session 過期重換（force）同樣帶閘門 cookie", _c2 == "NEWKEY" and _sc_calls[1] == (True, _G))
+    srv._explicit_cookie = lambda ctx: "key=ONLY"
+    _sc_calls.clear()
+    check("srv._cookie：貼的 Cookie 沒有閘門 cookie（舊做法）→ 原樣用、不呼叫自動換",
+          srv._cookie(None) == "key=ONLY" and _sc_calls == [])
+    srv._explicit_cookie = lambda ctx: ""
+    check("srv._cookie：沒貼 Cookie → 單用帳密自動換（沒有閘門的環境）",
+          srv._cookie(None) == "NEWKEY" and _sc_calls == [(False, "")])
+    check("srv._gate：只回閘門 cookie；沒貼回空字串",
+          srv._gate(None) == "" and
+          (setattr(srv, "_explicit_cookie", lambda ctx: "key=K; _oauth2_proxy_0=A") or srv._gate(None)) == "_oauth2_proxy_0=A")
+finally:
+    srv._explicit_cookie, srv._auth, m2kcal.session_cookie = _sv_saved
+
+# 健檢（查無帳號）與 book／update_event 呼叫端都要把閘門 cookie 帶下去，否則閘門後面健檢一律「沒驗過」
+_sv_saved2 = (m2kcal.session_cookie, m2kcal.fetch_schedule)
+_gates_seen = []
+m2kcal.session_cookie = lambda auth, force=False, gate="": _gates_seen.append(gate) or "c"
+m2kcal.fetch_schedule = lambda *a, **k: []
+try:
+    srv._missing_accounts(("u", "me@example.com", "pw"), ["a@example.com"], _G)
+    srv._account_exists(("u", "me@example.com", "pw"), "g@example.com", _G)
+finally:
+    m2kcal.session_cookie, m2kcal.fetch_schedule = _sv_saved2
+check("_missing_accounts／_account_exists 把閘門 cookie 交給 session_cookie", _gates_seen == [_G, _G])
+
+_sv_saved3 = (srv._auth, srv._explicit_cookie, srv._vet_note)
+_vet_gates = []
+class _Stop(Exception): pass
+def _vet_stop(auth, attendees, gate=""):
+    _vet_gates.append(gate); raise _Stop()
+srv._auth = lambda ctx: ("u", "me@example.com", "pw")
+srv._explicit_cookie = lambda ctx: "key=K; _oauth2_proxy_0=A; _oauth2_proxy_1=B"
+srv._vet_note = _vet_stop
+try:
+    _c0 = type("C", (), {"headers": None})()
+    for _fn in (lambda: srv.book("gate", "2026-12-10 10:00", attendees=["a@example.com"], ctx=_c0),
+                lambda: srv.update_event("UID-1", add_attendees=["a@example.com"], ctx=_c0)):
+        try: _fn()
+        except _Stop: pass
+finally:
+    srv._auth, srv._explicit_cookie, srv._vet_note = _sv_saved3
+check("book／update_event 呼叫健檢時帶上閘門 cookie", _vet_gates == [_G, _G])
+
+_sv_saved4 = (srv._missing_accounts, srv._group_mailbox_paths)
+_ma_gates = []
+srv._missing_accounts = lambda auth, att, gate="": (_ma_gates.append(gate), ([], True))[1]
+srv._group_mailbox_paths = lambda auth: {}
+try:
+    srv._vet_note(("u", "me@example.com", "pw"), ["a@example.com"], _G)
+finally:
+    srv._missing_accounts, srv._group_mailbox_paths = _sv_saved4
+check("_vet_note 把閘門 cookie 交給 _missing_accounts", _ma_gates == [_G])
+
+
+# 審查後補強：gate_cookie 只收合法值、自動換失敗退回貼上的 key、webmail 登入計入憑證失效保護、find_group 帶閘門
+check("gate_cookie：值含全形分號／空白／非 ASCII → 整個丟掉（不然送出時才丟 UnicodeEncodeError）",
+      m2kcal.gate_cookie("_oauth2_proxy_0=A；_oauth2_proxy_1=B") == ""
+      and m2kcal.gate_cookie("_oauth2_proxy_0=A B") == ""
+      and m2kcal.gate_cookie('_oauth2_proxy_0="A"') == ""
+      and m2kcal.gate_cookie("_oauth2_proxy_0=A-b_c.d%3D; key=x") == "_oauth2_proxy_0=A-b_c.d%3D")
+
+_sv_saved5 = (srv._explicit_cookie, srv._auth, m2kcal.session_cookie)
+def _sc_fail(auth, force=False, gate=""): raise m2kcal.M2KError("登入沒拿到 session")
+m2kcal.session_cookie = _sc_fail
+srv._auth = lambda ctx: ("u", "me@example.com", "pw")
+try:
+    srv._explicit_cookie = lambda ctx: "key=OLD; _oauth2_proxy_0=A"
+    check("srv._cookie：自動換失敗但貼的整串還有 key → 退回原樣用（與舊做法一致）",
+          srv._cookie(None) == "key=OLD; _oauth2_proxy_0=A" and srv._cookie(None, force=True) == "key=OLD; _oauth2_proxy_0=A")
+    srv._explicit_cookie = lambda ctx: "_oauth2_proxy_0=A"
+    check("srv._cookie：自動換失敗且沒有 key 可退（OAuth token 只封閘門）→ 空字串並記下原因",
+          srv._cookie(None) == "" and "沒拿到 session" in srv._no_session_detail())
+    srv._explicit_cookie = lambda ctx: "monkey=1; _oauth2_proxy_0=A"
+    check("srv._cookie：名字只是以 key 結尾的 cookie（monkey）不算有 key", srv._cookie(None) == "")
+    def _auth_missing(ctx): raise m2kcal.M2KError("需要 Authorization: Basic")
+    srv._auth = _auth_missing
+    srv._explicit_cookie = lambda ctx: "key=OLD; _oauth2_proxy_0=A"
+    check("HTTP 只帶 X-M2K-Cookie、沒有 Basic（拿不到帳密）：照舊直接用貼的整串，不報錯",
+          srv._cookie(None) == "key=OLD; _oauth2_proxy_0=A")
+finally:
+    srv._explicit_cookie, srv._auth, m2kcal.session_cookie = _sv_saved5
+
+# webmail 登入計入憑證失效保護（與 CalDAV 共用計數）：撤銷的密碼不會每 2 分鐘送一次
+def _guard(user): return m2kcal.cred_blocked(user, "pw")
+def _login_with(status, key="", location="", track=True, user="w1@example.com"):
+    _bi.__import__ = _install_capture_login(key, [], status=status, location=location)
+    try:
+        m2kcal.login_cookie(("url", user, "pw"), _G, track)
+    except m2kcal.M2KError:
+        pass
+    finally:
+        _bi.__import__ = _bi_orig_import
+m2kcal._auth_fail.clear(); m2kcal._probing.clear(); m2kcal._audit_seen.clear()
+_login_with(200); _login_with(200)
+check("webmail 登入連續 2 次沒拿到 session（200 無 key）→ 憑證被暫停送出", _guard("w1@example.com") != "")
+m2kcal._auth_fail.clear()
+_login_with(302, location="https://m.example/oauth2/start", user="w2@example.com")
+_login_with(302, location="https://m.example/oauth2/start", user="w2@example.com")
+_login_with(403, user="w2@example.com"); _login_with(403, user="w2@example.com")
+check("被 SSO 閘門導走（3xx）或存取規則擋（403）與密碼對錯無關 → 不計入", _guard("w2@example.com") == "")
+_login_with(200, user="w3@example.com", track=False); _login_with(200, user="w3@example.com", track=False)
+check("track=False（OAuth /login 驗證）不計入", _guard("w3@example.com") == "")
+_login_with(200, user="w4@example.com")
+_login_with(200, key="K", user="w4@example.com")
+_login_with(200, user="w4@example.com")
+check("拿到 key 算成功：歸零，之後再失敗 1 次不會被擋（只有連續才擋）", _guard("w4@example.com") == "")
+_ebuf2 = _io.StringIO()
+m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
+with _ctxlib.redirect_stderr(_ebuf2):
+    _login_with(200, user="w5@example.com")
+check("稽核行標明 via=weblogin，分得出是哪個協定", "m2k-upstream-auth-fail user=w5@example.com consecutive=1 via=weblogin" in _ebuf2.getvalue())
+m2kcal._auth_fail.clear(); m2kcal._probing.clear(); m2kcal._audit_seen.clear()
+
+# find_group 的群組信箱驗證也要帶閘門 cookie
+if srv:
+    _saved_fg3 = (srv._auth, srv._explicit_cookie, srv._account_exists, m2kcal.list_directory_groups,
+                  m2kcal.directory_group_members, m2kcal.group_mailbox, srv._DIRGROUPS_CACHE.copy())
+    _fg_gates = []
+    srv._auth = lambda ctx: ("u", "fgate@example.com", "pw")
+    srv._explicit_cookie = lambda ctx: "key=K; _oauth2_proxy_0=A; _oauth2_proxy_1=B"
+    srv._account_exists = lambda auth, box, gate="": (_fg_gates.append(gate), True)[1]
+    m2kcal.list_directory_groups = lambda auth: [{"name": "TEAM_G", "path": "/ORG/TEAM_G", "href": "/g"}]
+    m2kcal.directory_group_members = lambda href, auth=None: [("A", "a@example.com")]
+    m2kcal.group_mailbox = lambda name, user: "box@example.com"
+    srv._DIRGROUPS_CACHE.clear()
+    try:
+        srv.find_group("team_g", ctx=type("C", (), {"headers": None})())
+    finally:
+        (srv._auth, srv._explicit_cookie, srv._account_exists, m2kcal.list_directory_groups,
+         m2kcal.directory_group_members, m2kcal.group_mailbox) = _saved_fg3[:6]
+        srv._DIRGROUPS_CACHE.clear(); srv._DIRGROUPS_CACHE.update(_saved_fg3[6])
+    check("find_group 驗證群組信箱時把閘門 cookie 交給 _account_exists", _fg_gates == [_G])
+
+
+# 到期後的試探：登入沒有結論（被閘門導走／403）時要放掉試探名額，下一個呼叫才能再試；session_cookie 要把 track 轉下去
+_ku = m2kcal._cred_key("w6@example.com", "pw")
+for _st, _loc in ((403, ""), (302, "https://m.example/oauth2/start")):
+    m2kcal._auth_fail.clear(); m2kcal._probing.clear()
+    m2kcal._auth_fail[_ku] = (m2kcal.AUTH_FAIL_LIMIT, time.time() - m2kcal.AUTH_BLOCK_SECONDS - 5)
+    check("封鎖到期：第一個呼叫放行去試探", m2kcal.cred_blocked("w6@example.com", "pw") == "" and _ku in m2kcal._probing)
+    _login_with(_st, location=_loc, user="w6@example.com")
+    check(f"試探遇到 HTTP {_st} 沒有結論 → 放掉試探名額、不再擋一整個週期",
+          _ku not in m2kcal._probing and m2kcal.cred_blocked("w6@example.com", "pw") == "")
+m2kcal._auth_fail.clear(); m2kcal._probing.clear(); m2kcal._audit_seen.clear()
+
+m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+_bi.__import__ = _install_capture_login("", [], status=200)
+try:
+    for _g in (_G, _G + "x"):         # 不同閘門指紋，避開 120 秒負快取，才會真的各送一次
+        try: m2kcal.session_cookie(("url", "w7@example.com", "pw"), gate=_g, track=False)
+        except m2kcal.M2KError: pass
+finally:
+    _bi.__import__ = _bi_orig_import
+    m2kcal._session_cache.clear(); m2kcal._login_fail_cache.clear()
+check("session_cookie(track=False) 把 track 轉給 login_cookie：登入失敗不計入保護", _guard("w7@example.com") == "")
+m2kcal._auth_fail.clear(); m2kcal._audit_seen.clear()
 
 print("\n全部通過 ✅")
