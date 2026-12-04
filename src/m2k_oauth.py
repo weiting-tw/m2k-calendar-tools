@@ -79,6 +79,12 @@ DEFAULT_CLIENTS_PATH = os.environ.get("M2K_OAUTH_CLIENTS") or os.path.join(ROOT,
 
 
 # ---------- token 加解密（憑證只存在於 token 密文內） ----------
+def require_cookie() -> bool:
+    """環境變數 M2K_REQUIRE_COOKIE 為真值時，登入頁的 webmail Cookie 欄位改成必填
+    （mail 前面有 SSO 閘門、整個部署都要靠它換 webmail session 的環境）。每次請求現讀，改了不用重編。"""
+    return os.environ.get("M2K_REQUIRE_COOKIE", "").strip().lower() in ("1", "true", "yes", "on")
+
+
 class TokenCrypto:
     _AAD = b"m2k-bridge-v1"
 
@@ -240,6 +246,22 @@ class M2KOAuthProvider:
 
     def _login_html(self, txn: str, error: str = "") -> str:
         err = f'<p class="err">{error}</p>' if error else ""
+        howto = ('<p class="note">已登入的 webmail → F12 → Network → 任一請求 → Request Headers → '
+                 '複製<b>整串</b> Cookie 的值（要含 _oauth2_proxy_0／_oauth2_proxy_1；key 不用，'
+                 '伺服器會用應用程式專用密碼自己換）。</p>')
+        textarea = ('<textarea name="cookie" rows="4" {req}placeholder="貼上整串 Cookie（含 _oauth2_proxy_0／_oauth2_proxy_1）" '
+                    'style="width:100%;box-sizing:border-box;margin:6px 0;border:1px solid #cbd5e1;'
+                    'border-radius:6px;font-size:12px;padding:8px"></textarea>')
+        if require_cookie():
+            cookie_block = ('<p style="font-size:13px;margin:14px 0 0"><b>webmail Cookie</b> <b class="err">（必填）</b></p>'
+                            '<p class="note">此部署的 mail 前面有 SSO 閘門，沒有它就查不到同事行程。</p>'
+                            + howto + textarea.format(req="required ")
+                            + '<p class="note">只需貼一次；閘門 Cookie 失效或過期時，重新連接再貼即可。</p>')
+        else:
+            cookie_block = ('<details><summary class="note" style="cursor:pointer">'
+                            '選填：webmail Cookie（要查同事行程才需要）</summary>'
+                            + howto + textarea.format(req="")
+                            + '<p class="note">閘門 Cookie 失效或過期時，重新連接再貼一次即可。</p></details>')
         return f"""<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>m2k 行事曆授權</title>
 <style>body{{font-family:-apple-system,"PingFang TC",sans-serif;background:#f1f5f9;display:flex;
@@ -257,9 +279,7 @@ border-radius:8px;font-size:14px;cursor:pointer}}button:disabled{{background:#94
 <input type="hidden" name="txn" value="{txn}">
 <input name="user" placeholder="帳號（可省略 @{DEFAULT_DOMAIN}）" autocomplete="username" required>
 <input name="password" type="password" placeholder="應用程式專用密碼" autocomplete="current-password" required>
-<details><summary class="note" style="cursor:pointer">選填：webmail Cookie（要查同事行程才需要）</summary>
-<textarea name="cookie" rows="3" placeholder="已登入的 webmail → F12 → Network → 任一請求 → Request Headers → 複製整串 Cookie 的值（要含 key 與 _oauth2_proxy_*，不能只抄 key）" style="width:100%;box-sizing:border-box;margin:6px 0;border:1px solid #cbd5e1;border-radius:6px;font-size:12px;padding:8px"></textarea>
-<p class="note">Cookie 為短效，過期時重新連接再貼一次即可。</p></details>
+{cookie_block}
 <button id="sb" type="submit">驗證並授權</button>
 <p class="note">憑證只用來即時驗證並加密封入你的存取權杖，伺服器不儲存。
 撤銷方式：到 webmail 撤銷該應用程式專用密碼。</p>
@@ -342,6 +362,13 @@ code{{background:#f1f5f9;border-radius:4px;padding:1px 5px;font-size:12px;word-b
             return self._page(self._login_html(
                 "", "此授權階段已失效或已過期。若尚未連上，請回到用戶端重新連接一次。"), 400)
         client_id, params = entry["cid"], entry["params"]
+        gate = m2kcal.gate_cookie(cookie)
+        if require_cookie() and not gate:
+            # 只看格式、沒送給上游，不算一次密碼嘗試
+            msg = ("此部署必須貼 webmail Cookie，欄位不能留空。" if not cookie else
+                   "貼上的 Cookie 裡找不到 SSO 閘門的 _oauth2_proxy_0／_oauth2_proxy_1，"
+                   "請複製 Request Headers 裡『整串』Cookie。")
+            return self._page(self._login_html(txn, msg), 400)
 
         # 失敗節流：上游會封鎖「多次錯誤密碼」的來源 IP（即本 server 的 IP），
         # 達門檻就先在這裡擋下，不透傳給上游
@@ -363,13 +390,19 @@ code{{background:#f1f5f9;border-radius:4px;padding:1px 5px;font-size:12px;word-b
                     "", "嘗試次數過多，此授權交易已作廢，請回到用戶端重新連接。"), 429)
             return self._page(self._login_html(txn, "驗證失敗：帳號或應用程式專用密碼不正確。"), 401)
         if cookie:
-            # 有貼 Cookie 就順手驗一次（查自己一小段），壞的當場退回，免得連上後才發現查不到
+            # 有貼 Cookie 就順手驗一次（查自己一小段），壞的當場退回，免得連上後才發現查不到。
+            # 有閘門 cookie 時走和日後呼叫相同的路：帶著它用應用程式專用密碼換 key，再查
             now = time.time()
+
+            def check():
+                ck = m2kcal.session_cookie(auth, force=True, gate=gate, track=False) if gate else cookie
+                m2kcal.fetch_schedule(ck, user, dt.datetime.fromtimestamp(now),
+                                      dt.datetime.fromtimestamp(now + 60))
             try:
-                await anyio.to_thread.run_sync(lambda: m2kcal.fetch_schedule(
-                    cookie, user, dt.datetime.fromtimestamp(now), dt.datetime.fromtimestamp(now + 60)))
+                await anyio.to_thread.run_sync(check)
             except m2kcal.M2KError as err:
-                return self._page(self._login_html(txn, f"帳密正確，但 webmail Cookie 無效：{err}"), 401)
+                return self._page(self._login_html(txn, f"帳密正確，但 webmail 驗證沒過（Cookie 或 webmail 登入）：{err}"), 401)
+            cookie = gate or cookie     # token 只封閘門 cookie：key 短效、伺服器會自己換，不必帶進去
 
         del self._pending[txn]
         code = secrets.token_urlsafe(32)

@@ -111,6 +111,7 @@ Docker Hub、有新版就自動拉取並重建容器（資料在 volume，不受
 | 全面撤銷 | 刪掉 volume 裡的 `bridge-key` 後重啟（換金鑰＝所有已發 token 立即失效） |
 | 個人撤銷 | 使用者到 webmail 撤銷該應用程式專用密碼即可 |
 | 看記錄 | `docker compose logs -f`（uvicorn access log） |
+| （選配）OAuth 登入頁的 webmail Cookie 必填 | 環境變數 `M2K_REQUIRE_COOKIE=1`（`true`／`yes`／`on` 亦可）。mail 前面有 SSO 閘門的部署用：使用者連接時必須貼含 `_oauth2_proxy_*` 的 Cookie，否則查同事行程一律被閘門擋；沒貼或貼的沒有閘門 cookie 會在登入頁當場退回。不設＝選填。改了要重建容器 |
 | （選配）全公司人名搜尋 | webmail 匯出公司通訊錄 CSV/vCard 放進容器可讀路徑，環境變數 `M2K_DIRECTORY_FILE` 指向它 |
 
 ## 五、安全注意事項

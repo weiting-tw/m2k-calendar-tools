@@ -4,9 +4,13 @@ status: accepted
 
 # MCP 用 CalDAV 帳密自動換 webmail session，取代手動貼 Cookie
 
-> 2026-12-04 註記：mail 前面已加 oauth2-proxy SSO 閘門，`/cgi-bin/login` 一律 302 → `/oauth2/start`，
-> 本 ADR 的自動換法在該環境失效，回到 ADR-0002 的手動貼 Cookie——但要貼**整串**（含 `_oauth2_proxy_*`），
-> 不再只有 `key`。正文是 1.15.0 當時的決策，保留不改。
+> 2026-12-04 註記：mail 前面已加 oauth2-proxy SSO 閘門，沒帶閘門 cookie 的 `/cgi-bin/login` 一律 302 → `/oauth2/start`，
+> 本 ADR 的自動換法單獨使用時失效。實測（真實登入後）：**帶著 `_oauth2_proxy_0／_1` 閘門 cookie，同一個
+> 帳號＋應用程式專用密碼 POST 仍換得到 `key`**，且該 `key` 與閘門 cookie 一起打排程端點正常。
+> 因此現行做法：使用者手動貼**一次**閘門 cookie（ADR-0002 的 Cookie 管道，OAuth 模式封在 token 裡，
+> 只留 `_oauth2_proxy*`、丟掉短效的 `key`），`key` 仍由本 ADR 的機制自動換、自動重換。
+> 閘門 cookie 失效時才需重貼。部署端 `M2K_REQUIRE_COOKIE=1` 可讓 OAuth 登入頁這欄改必填。
+> 正文是 1.15.0 當時的決策，保留不改。
 
 ADR-0002 讓查同事行程改用 webmail Cookie 透傳，但要使用者手動從瀏覽器複製、且短效常過期。
 實測發現：CalDAV 用的那組帳號＋應用程式專用密碼，純 POST 到 `/cgi-bin/login`

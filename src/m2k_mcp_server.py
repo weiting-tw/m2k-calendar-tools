@@ -127,22 +127,33 @@ def _explicit_cookie(ctx):
     return os.environ.get("M2K_COOKIE", "")
 
 
+def _gate(ctx) -> str:
+    """使用者貼的 Cookie 裡的 SSO 閘門 cookie（_oauth2_proxy*）；沒貼或沒有閘門 cookie 回空字串。"""
+    return m2kcal.gate_cookie(_explicit_cookie(ctx))
+
+
 _session_fail = threading.local()   # 最近一次自動換 session 失敗的原因，拿不到時如實說明
 
 
 def _cookie(ctx, force=False):
-    """取 webmail Cookie（查他人行事曆用）。先看使用者明確提供的；沒有就用本次的
-    CalDAV 帳密（應用程式專用密碼）向 /cgi-bin/login 自動換一個、帶快取。
-    兩者都拿不到才回空字串，由呼叫端用 _no_session_detail() 明講。
+    """取 webmail Cookie（查他人行事曆用）。
+    使用者貼的 Cookie 含 SSO 閘門 cookie → 只取閘門部分，用本次的 CalDAV 帳密（應用程式專用密碼）
+    帶著它向 /cgi-bin/login 自動換 key、帶快取；key 過期自動重換，閘門 cookie 只需貼一次。
+    自動換失敗（或這個模式拿不到帳密，例如 HTTP 只帶 X-M2K-Cookie）時，若貼的整串裡還有 key，
+    退回原樣用——與只貼整串的舊做法一樣；OAuth token 只封閘門部分、沒有 key 可退。
+    貼的 Cookie 沒有閘門 cookie（直連或舊做法）→ 原樣用，不重換。
+    沒貼就單用帳密自動換（沒有閘門的環境）。都拿不到才回空字串，由呼叫端用 _no_session_detail() 明講。
     force=True 強制重換（session 過期時）。"""
     _session_fail.reason = ""
-    if not force:
-        explicit = _explicit_cookie(ctx)
-        if explicit.strip():
-            return explicit
+    explicit = _explicit_cookie(ctx)
+    gate = m2kcal.gate_cookie(explicit)
+    if not force and not gate and explicit.strip():
+        return explicit
     try:
-        return m2kcal.session_cookie(_auth(ctx) or m2kcal.creds(), force=force)
+        return m2kcal.session_cookie(_auth(ctx) or m2kcal.creds(), force=force, gate=gate)
     except m2kcal.M2KError as err:
+        if gate and re.search(r"(?:^|;)\s*key=", explicit):
+            return explicit
         _session_fail.reason = str(err)
         return ""
 
@@ -335,7 +346,7 @@ def book(title: str, start: str, end: str = "", location: str = "",
                                          interval=repeat_interval)
         auth = _auth(ctx) or m2kcal.creds()
         # 壞位址會被原樣寫進事件、之後沒人會發現；先擋下來讓使用者確認
-        blockers, vet_notes = _vet_note(auth, attendees)
+        blockers, vet_notes = _vet_note(auth, attendees, _gate(ctx))
         if blockers and not confirmed_attendees:
             return ("尚未建立會議，請先確認與會者名單：\n"
                     + "\n".join("  ✗ " + b for b in blockers)
@@ -425,7 +436,7 @@ def update_event(uid: str, title: str = "", start: str = "", end: str = "",
                                              interval=repeat_interval)
         auth = _auth(ctx) or m2kcal.creds()
         # 加人時同樣先驗，否則壞位址一樣會被寫進既有事件
-        blockers, vet_notes = _vet_note(auth, add_attendees)
+        blockers, vet_notes = _vet_note(auth, add_attendees, _gate(ctx))
         if blockers and not confirmed_attendees:
             return ("尚未修改，請先確認要加入的與會者：\n"
                     + "\n".join("  ✗ " + b for b in blockers)
@@ -865,12 +876,12 @@ def _group_mailbox_paths(auth) -> dict:
 _VET_MAX = 80        # 一次最多驗這麼多個，避免超大名單把 book 拖太久
 
 
-def _account_exists(auth, email) -> "bool | None":
+def _account_exists(auth, email, gate="") -> "bool | None":
     """問排程端點這個位址有沒有帳號。True/False；拿不到 session 回 None（沒驗）。
     群組信箱在 CardDAV 裡沒有對應欄位（實測 vCard 只有個人欄位、集合也只有
     resourcetype），只能由部門名推導；推導出來的東西至少要驗一下存不存在。"""
     try:
-        cookie = m2kcal.session_cookie(auth)
+        cookie = m2kcal.session_cookie(auth, gate=gate)
     except Exception:
         return None
     s0 = dt.datetime.now()
@@ -883,12 +894,12 @@ def _account_exists(auth, email) -> "bool | None":
         return None
 
 
-def _missing_accounts(auth, attendees) -> tuple[list[str], bool]:
+def _missing_accounts(auth, attendees, gate="") -> tuple[list[str], bool]:
     """問排程端點哪些位址查無帳號（權威判準，每個約 0.1 秒）。
     回 (查無的位址, 是否真的驗過)。拿不到 webmail session 就回 ([], False)——
     沒驗過不等於都正確，呼叫端要照實說。"""
     try:
-        cookie = m2kcal.session_cookie(auth)
+        cookie = m2kcal.session_cookie(auth, gate=gate)
     except Exception:
         return [], False
     s = dt.datetime.now()
@@ -905,7 +916,7 @@ def _missing_accounts(auth, attendees) -> tuple[list[str], bool]:
     return missing, True
 
 
-def _vet_note(auth, attendees) -> tuple[list[str], list[str]]:
+def _vet_note(auth, attendees, gate="") -> tuple[list[str], list[str]]:
     """跑與會者健檢，回 (blockers, notes)。blockers 非空代表該先讓使用者確認。"""
     if not attendees:
         return [], []
@@ -919,7 +930,7 @@ def _vet_note(auth, attendees) -> tuple[list[str], list[str]]:
     if r["invalid"]:
         blockers.append("這些不是合法的 email：" + "、".join(r["invalid"]))
     good = [a for a in attendees if a and a.strip() not in r["invalid"]]
-    missing, verified = _missing_accounts(auth, good)
+    missing, verified = _missing_accounts(auth, good, gate)
     if missing:
         blockers.append("伺服器查無這些帳號（打錯或已離職）：" + "、".join(missing))
     elif not verified:
@@ -1011,7 +1022,7 @@ def find_group(name: str, recursive: bool = True, ctx: Context = None) -> str:
             if box:
                 # 曾經用「有沒有在往來紀錄裡」判斷，但那會自我污染——打錯的位址
                 # 一旦寄過就永遠算「見過」。改問伺服器。
-                ok = _account_exists(auth, box)
+                ok = _account_exists(auth, box, _gate(ctx))
                 seen = ("（伺服器確認存在）" if ok is True else
                         "（伺服器查無此帳號，別帶進 attendees）" if ok is False else
                         "（無法驗證，由部門名推導）")

@@ -279,4 +279,115 @@ check("401 日誌：X-Forwarded-For 夾帶空白與 key=value 也偽造不出新
 _o, _ = _logged(401, {"x-forwarded-for": "9.9.9.9\nm2k-mcp-401 reason=expired user=victim ip=1.1.1.1"})
 check("401 日誌：換行不能偽造出第二行日誌", _o.count("\n") == 1)
 
+
+# 10) 登入頁的 webmail Cookie：M2K_REQUIRE_COOKIE 決定必填或選填；有閘門 cookie 時只封閘門部分進 token
+from urllib.parse import parse_qs, urlparse
+
+
+def mk_post_c(txn, cookie, ip="9.9.9.9"):
+    body = urlencode({"txn": txn, "user": "x", "password": "y", "cookie": cookie}).encode()
+    scope = {"type": "http", "method": "POST",
+             "headers": [(b"content-type", b"application/x-www-form-urlencoded"),
+                         (b"content-length", str(len(body)).encode())],
+             "query_string": b"", "client": (ip, 1)}
+    sent = {"v": False}
+
+    async def receive():
+        if sent["v"]:
+            return {"type": "http.disconnect"}
+        sent["v"] = True
+        return {"type": "http.request", "body": body, "more_body": False}
+    return Request(scope, receive)
+
+
+_GATE = "_oauth2_proxy_0=A; _oauth2_proxy_1=B"
+_saved_env = os.environ.pop("M2K_REQUIRE_COOKIE", None)
+_saved_fns = (mo.m2kcal.connect, mo.m2kcal.session_cookie, mo.m2kcal.fetch_schedule)
+_log = {"connect": 0, "session": [], "fetch": []}
+
+
+def _connect_ok(auth, track=True):
+    _log["connect"] += 1
+
+
+def _session_ok(auth, force=False, gate="", track=True):
+    _log["session"].append((force, gate, track))
+    return gate + "; key=NEWKEY"
+
+
+def _fetch_ok(ck, email, s, e):
+    _log["fetch"].append(ck)
+    return []
+
+
+mo.m2kcal.connect, mo.m2kcal.session_cookie, mo.m2kcal.fetch_schedule = _connect_ok, _session_ok, _fetch_ok
+with tempfile.TemporaryDirectory() as td:
+    pq = mo.M2KOAuthProvider(crypto, clients_path=os.path.join(td, "c.json"))
+    try:
+        # 表單：預設選填（摺疊、不帶 required）；M2K_REQUIRE_COOKIE=1 → 必填（展開、textarea required）
+        _opt = pq._login_html("t")
+        check("預設：webmail Cookie 欄位選填（摺疊、不強制）", "<details>" in _opt and "選填" in _opt
+              and 'name="cookie" rows="4" required' not in _opt)
+        for _v in ("1", "true", "YES", " on "):
+            os.environ["M2K_REQUIRE_COOKIE"] = _v
+            check(f"M2K_REQUIRE_COOKIE={_v!r} → 必填", mo.require_cookie())
+        for _v in ("", "0", "false", "no", "off", "maybe"):
+            os.environ["M2K_REQUIRE_COOKIE"] = _v
+            check(f"M2K_REQUIRE_COOKIE={_v!r} → 仍是選填", not mo.require_cookie())
+        os.environ["M2K_REQUIRE_COOKIE"] = "1"
+        _req = pq._login_html("t")
+        check("必填：欄位直接展開（不摺疊）、textarea 帶 required、標示必填",
+              "<details>" not in _req and 'name="cookie" rows="4" required' in _req and "必填" in _req)
+        check("兩種模式的表單都說明 key 不用貼、只要 _oauth2_proxy_*",
+              all("_oauth2_proxy_0" in h and "key 不用" in h for h in (_opt, _req)))
+
+        # 必填：空的／沒有閘門 cookie 在送上游之前就擋下，不算密碼嘗試
+        _n0 = _log["connect"]
+        r_empty = run(pq.login_submit(mk_post_c(run(new_txn(pq)), "")))
+        r_nogate = run(pq.login_submit(mk_post_c(run(new_txn(pq)), "key=abc; dtSa=-")))
+        check("必填＋沒貼 Cookie → 400、說明必填", r_empty.status_code == 400 and "必須貼" in r_empty.body.decode())
+        check("必填＋貼的沒有 _oauth2_proxy → 400、點名要整串", r_nogate.status_code == 400
+              and "找不到 SSO 閘門" in r_nogate.body.decode())
+        check("這兩種都沒打上游、也沒發 code", _log["connect"] == _n0 and not pq._codes)
+
+        # 必填＋有效閘門 cookie：用和日後呼叫相同的路驗證，token 只封閘門 cookie（丟掉短效的 key）
+        r_ok = run(pq.login_submit(mk_post_c(run(new_txn(pq)), "key=OLD; " + _GATE + "; dtSa=-")))
+        check("必填＋有效閘門 cookie → 轉回用戶端（302）", r_ok.status_code == 302)
+        check("驗證走自動換 key 的路徑（force、帶閘門），再用換到的 key 查自己",
+              _log["session"] == [(True, _GATE, False)] and _log["fetch"] == [_GATE + "; key=NEWKEY"])
+        _code = parse_qs(urlparse(r_ok.headers["location"]).query)["code"][0]
+        _ac = run(pq.load_authorization_code(client_ok, _code))
+        check("授權碼只帶閘門 cookie（沒有 key、追蹤 cookie）", _ac.m2k_cookie == _GATE)
+        _tok = run(pq.exchange_authorization_code(client_ok, _ac))
+        check("access／refresh token 解開後 cookie 也只有閘門部分",
+              pq.crypto.open(_tok.access_token)["k"] == _GATE and pq.crypto.open(_tok.refresh_token)["k"] == _GATE)
+
+        # 必填＋閘門 cookie 已失效：當場退回，不發 code
+        def _session_dead(auth, force=False, gate="", track=True):
+            raise mo.m2kcal.M2KError("SSO 閘門沒接受貼上的 Cookie：已失效或過期")
+        mo.m2kcal.session_cookie = _session_dead
+        _codes_before = len(pq._codes)
+        r_dead = run(pq.login_submit(mk_post_c(run(new_txn(pq)), _GATE)))
+        check("閘門 cookie 失效 → 401、帶出原因、不發 code",
+              r_dead.status_code == 401 and "webmail 驗證沒過" in r_dead.body.decode()
+              and len(pq._codes) == _codes_before)
+        mo.m2kcal.session_cookie = _session_ok
+
+        # 選填模式（預設）行為不變：沒貼就不驗證；貼了沒有閘門 cookie 的舊式 Cookie → 原樣驗證、原樣封入
+        os.environ.pop("M2K_REQUIRE_COOKIE", None)
+        _log["session"].clear(); _log["fetch"].clear()
+        r_none = run(pq.login_submit(mk_post_c(run(new_txn(pq)), "")))
+        check("選填＋沒貼 Cookie → 通過、不做 Cookie 驗證", r_none.status_code == 302 and not _log["fetch"])
+        r_old = run(pq.login_submit(mk_post_c(run(new_txn(pq)), "key=OLDSTYLE")))
+        _code2 = parse_qs(urlparse(r_old.headers["location"]).query)["code"][0]
+        check("選填＋舊式 Cookie（沒有閘門）→ 原樣驗證、原樣封入，不呼叫自動換",
+              _log["fetch"] == ["key=OLDSTYLE"] and not _log["session"]
+              and run(pq.load_authorization_code(client_ok, _code2)).m2k_cookie == "key=OLDSTYLE")
+    finally:
+        mo.m2kcal.connect, mo.m2kcal.session_cookie, mo.m2kcal.fetch_schedule = _saved_fns
+        if _saved_env is None:
+            os.environ.pop("M2K_REQUIRE_COOKIE", None)
+        else:
+            os.environ["M2K_REQUIRE_COOKIE"] = _saved_env
+
 print("\n全部通過 ✅")
