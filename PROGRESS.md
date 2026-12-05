@@ -3,6 +3,7 @@
 最後更新：2026-09-21（使用者腳本合併 + 他人行事曆走排程端點）
 
 ## 2026-12-06 共用通行證的全自動重拿（密碼＋TOTP，sidecar）
+- 版號 1.26.0。主服務程式沒變（`src/` 只有版號）；升版同時讓 CI 把 sidecar 發佈成 `a26007565/m2k-gate-renew:<版號>`（與主 image 同版號、同樣已存在就跳過，排在主 image 之後，失敗不擋主 image），NAS 直接 pull、不必自己 build。
 - 採購的閘門軟體（oauth2-proxy／Entra SSO）不支援 offline_access 或其他可自動化的授權方式，是目前唯一能做到
   無人值守重拿的路；推翻下面 2026-12-06 稍早「不做」的結論，改為把密碼＋TOTP 金鑰都封存起來自動帶。
 - 新增純函式模組：`scripts/totp.py`（RFC 6238，stdlib-only，驗過官方測試向量）、`scripts/secret_seal.py`

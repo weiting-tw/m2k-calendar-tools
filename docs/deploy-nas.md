@@ -158,8 +158,9 @@ sidecar 的容器使用者刻意與主容器同為 UID 10001：共用的 `/data/
 scripts/seal_renew_secret.py --out /path/to/local/renew
 # 產生 renew.enc（密文）與 renew.key（解密金鑰），兩個分開存放
 
-# 2. 建置 sidecar image（context 是 repo 根目錄）
-docker build -f docker/renew/Dockerfile -t m2k-gate-renew .
+# 2. 取得 sidecar image（CI 隨主 image 同版號發佈，不含任何機密）
+docker pull a26007565/m2k-gate-renew:latest      # 要固定版本就用 :1.26.0 之類的版號 tag
+# 想自己從原始碼建置：docker build -f docker/renew/Dockerfile -t a26007565/m2k-gate-renew .（context 是 repo 根目錄）
 
 # 3. 把 renew.enc 放到 NAS 的專屬 volume（例如 m2k-renew-secret:/secret/renew.enc），
 #    renew.key 的內容設進容器環境變數 M2K_RENEW_KEY（不要放進 /data 或任何 volume 檔案）
@@ -168,7 +169,7 @@ docker run -d --name m2k-gate-renew \
   -e M2K_RENEW_KEY=<renew.key 的內容> \
   -v m2k-renew-secret:/secret \
   -v m2k-data:/data \
-  m2k-gate-renew
+  a26007565/m2k-gate-renew:latest
 ```
 
 環境變數（見 `scripts/auto_renew_gate_cookie.py` 檔頭）：`M2K_MAIL_HOST`（必填）、`M2K_RENEW_KEY`（必填）、
