@@ -144,6 +144,14 @@ scripts/renew_gate_cookie.py               # 正式覆寫
 存在，只共用 `/data`（sidecar 只往裡面寫通行證本身）。絕不印出密碼、TOTP 金鑰、算出的驗證碼、
 Cookie 內容，日誌只留分類後的失敗原因（`m2k-auto-renew-ok` / `m2k-auto-renew-fail stage=... reason=...`）。
 
+重拿時機像憑證 renew：只在「快到期」時才登入。每次登入成功，sidecar 都把通行證的到期時間記進
+`M2K_EXPIRY_FILE`（只有一個 epoch 數字，不含機密）；之後每個檢查週期只比對時間，離到期還遠就什麼都不做
+（`m2k-auto-renew-skip reason=not_due`），進入到期前 `M2K_RENEW_MARGIN_HOURS`（預設 24 小時）才登入換新的，
+舊的在真的失效前就已被取代，不會有空窗。另外每次檢查也會打一次 `/oauth2/auth` 確認現有通行證還被認
+（不涉及登入）；記錄的到期時間不準、或通行證被提前撤銷時，靠這一步補救。
+這樣自動化登入的頻率貼著通行證實際的 7 天效期，不會因為固定排程硬重拿而白白增加短時間重複登入的次數
+——這正是 Entra ID Protection 判斷風險登入的訊號之一。剛部署、還沒有到期記錄時，第一輪會登入一次把記錄建起來。
+
 ```
 # 1. 在你自己的電腦上（不是 NAS）封存帳密＋TOTP 金鑰，全程 getpass 隱藏輸入
 scripts/seal_renew_secret.py --out /path/to/local/renew
@@ -164,7 +172,10 @@ docker run -d --name m2k-gate-renew \
 
 環境變數（見 `scripts/auto_renew_gate_cookie.py` 檔頭）：`M2K_MAIL_HOST`（必填）、`M2K_RENEW_KEY`（必填）、
 `M2K_SECRET_FILE`（預設 `/secret/renew.enc`）、`M2K_GATE_FILE`（預設 `/data/gate-cookie`）、
-`M2K_RENEW_INTERVAL_HOURS`（預設 24，通行證 7 天到期留足 margin）、`M2K_RENEW_RUN_ONCE`（真值只跑一次，手動測試或外部排程器用）。
+`M2K_EXPIRY_FILE`（預設 `/secret/renew-expiry`，放在 sidecar 專屬 volume，必須可寫，不能寫會在啟動時直接結束）、
+`M2K_RENEW_MARGIN_HOURS`（預設 24，到期前多久開始換；要大於檢查間隔）、
+`M2K_RENEW_CHECK_INTERVAL_HOURS`（預設 6，多久檢查一次；檢查本身不涉及登入）、
+`M2K_RENEW_RUN_ONCE`（真值只跑一次，手動測試或外部排程器用）。
 
 ## 五、安全注意事項
 

@@ -13,13 +13,23 @@
 絕不印出密碼、TOTP 金鑰、算出的驗證碼、Cookie 內容；日誌只留時間、階段、分類後的失敗原因
 （m2k-auto-renew-ok / m2k-auto-renew-fail stage=... reason=...），供 `docker logs` 監看。
 
+像憑證 renew 一樣，只在「快到期」時才去登入：每次登入成功都把通行證的到期時間記下來（M2K_EXPIRY_FILE），
+之後每個檢查週期只比對時間——離到期還遠就什麼都不做；進入到期前 M2K_RENEW_MARGIN_HOURS 才登入換新的，
+所以舊的在真的失效前就已經被取代，不會有空窗。另外每次也會打一次 /oauth2/auth 確認現有通行證還認
+（只是 HTTP GET，不涉及登入）；記錄的到期時間不準、或通行證被提前撤銷時，靠這一步補救。
+這樣真正會觸發自動化登入的頻率貼著通行證的 7 天效期，而不是不管有沒有必要固定排程硬重拿——
+後者等於白白增加短時間重複自動化登入的次數，而這正是 Entra ID Protection 判斷風險登入的訊號之一。
+
 環境變數：
-  M2K_MAIL_HOST             webmail 主機名稱（必填）
-  M2K_SECRET_FILE           seal_renew_secret.py 產生的 .enc 檔路徑（預設 /secret/renew.enc）
-  M2K_RENEW_KEY             對應的 .key 檔內容（必填；只給這個容器，不进 /data）
-  M2K_GATE_FILE             要寫入的通行證路徑（預設 /data/gate-cookie）
-  M2K_RENEW_INTERVAL_HOURS  多久重拿一次（預設 24；通行證 7 天到期，每天一次留足margin）
-  M2K_RENEW_RUN_ONCE        設真值只跑一次就結束（手動測試、或改由外部排程器呼叫這個容器時用）
+  M2K_MAIL_HOST                  webmail 主機名稱（必填）
+  M2K_SECRET_FILE                seal_renew_secret.py 產生的 .enc 檔路徑（預設 /secret/renew.enc）
+  M2K_RENEW_KEY                  對應的 .key 檔內容（必填；只給這個容器，不进 /data）
+  M2K_GATE_FILE                  要寫入的通行證路徑（預設 /data/gate-cookie）
+  M2K_EXPIRY_FILE                記錄通行證到期時間的檔案（預設 /secret/renew-expiry；只有到期 epoch，
+                                 不含機密，放在這個容器專屬的 volume，必須可寫）
+  M2K_RENEW_MARGIN_HOURS         到期前多久開始換新的（預設 24；要大於檢查間隔，不然可能跨過這個窗口）
+  M2K_RENEW_CHECK_INTERVAL_HOURS 多久檢查一次（預設 6；檢查本身不涉及登入，可以設得比較頻繁）
+  M2K_RENEW_RUN_ONCE             設真值只跑一次就結束（手動測試、或改由外部排程器呼叫這個容器時用）
 """
 import base64
 import os
@@ -174,7 +184,24 @@ def login_once(host, email, password, totp_secret, timeout=120):
             browser.close()
 
 
-def attempt(host, secret_path, key, gate_path, dry_run=False):
+def _read_expiry(path):
+    try:
+        return float(open(path, encoding="utf-8").read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_expiry(path, expiry):
+    if expiry is None:
+        return
+    try:
+        with open(path, "w", encoding="utf-8") as f:     # 寫壞了讀回來會是 None → 多換一次，無害
+            f.write(str(expiry))
+    except OSError as e:
+        _log("m2k-auto-renew-warn", stage="expiry_write", reason=type(e).__name__)
+
+
+def attempt(host, secret_path, key, gate_path, dry_run=False, expiry_path=None):
     try:
         blob = open(secret_path, "rb").read()
     except OSError as e:
@@ -217,8 +244,30 @@ def attempt(host, secret_path, key, gate_path, dry_run=False):
         _log("m2k-auto-renew-fail", stage="write_verify", reason=f"http_{st2}", restored=str(restored))
         return False
     cleanup_backup(gate_path)
+    if expiry_path:
+        _write_expiry(expiry_path, expiry)
     _log("m2k-auto-renew-ok", expiry=time.strftime("%Y-%m-%d %H:%M", time.localtime(expiry)) if expiry else "")
     return True
+
+
+def _current_gate_valid(host, gate_path):
+    """M2K_GATE_FILE 裡現有的通行證還有效嗎？只打一次 /oauth2/auth 確認（不涉及登入，
+    不會觸發 Entra 風險偵測），檔案不存在/讀不了/是空的都當作無效。"""
+    try:
+        gate = open(gate_path, encoding="utf-8").read().strip()
+    except OSError:
+        return False
+    if not gate:
+        return False
+    return gate_status(host, gate) == 202
+
+
+def _should_renew(host, gate_path, known_expiry, margin_h):
+    """兩個訊號任一個成立就該換：①沒記錄、或已進入到期前 margin_h 小時（主動，趕在失效前換）；
+    ②現有通行證已經不被閘門認了（保底，不管記錄怎麼說）。"""
+    if known_expiry is None or time.time() >= known_expiry - margin_h * 3600:
+        return True
+    return not _current_gate_valid(host, gate_path)
 
 
 def main(argv=None):
@@ -231,7 +280,9 @@ def main(argv=None):
     key_text = os.environ.get("M2K_RENEW_KEY", "")
     secret_path = os.environ.get("M2K_SECRET_FILE", "/secret/renew.enc")
     gate_path = os.environ.get("M2K_GATE_FILE", "/data/gate-cookie")
-    interval_h = float(os.environ.get("M2K_RENEW_INTERVAL_HOURS", "24") or 24)
+    expiry_path = os.environ.get("M2K_EXPIRY_FILE", "/secret/renew-expiry")
+    margin_h = float(os.environ.get("M2K_RENEW_MARGIN_HOURS", "24") or 24)
+    check_interval_h = float(os.environ.get("M2K_RENEW_CHECK_INTERVAL_HOURS", "6") or 6)
     once = a.dry_run or os.environ.get("M2K_RENEW_RUN_ONCE", "").strip().lower() in _TRUE
     if not host or not key_text:
         sys.exit("需要 M2K_MAIL_HOST 與 M2K_RENEW_KEY。")
@@ -240,16 +291,29 @@ def main(argv=None):
     except Exception:
         sys.exit("M2K_RENEW_KEY 格式不對（應該是 seal_renew_secret.py 產生的 .key 檔內容）。")
 
+    if not a.dry_run:
+        # 到期時間寫不進去，下一輪就會一直當成「沒記錄」而每個檢查週期都重新登入——啟動時就擋掉
+        try:
+            open(expiry_path, "a").close()
+        except OSError as e:
+            sys.exit(f"M2K_EXPIRY_FILE 不能寫（{type(e).__name__}）：{expiry_path}")
+
     fails = 0
     while True:
-        _log("m2k-auto-renew-start")
-        ok = attempt(host, secret_path, key, gate_path, dry_run=a.dry_run)
-        fails = 0 if ok else fails + 1
-        if fails >= 3:
-            _log("m2k-auto-renew-fail-repeated", count=str(fails))
+        if not a.dry_run and not _should_renew(host, gate_path, _read_expiry(expiry_path), margin_h):
+            # 離到期還遠、現有通行證也還認：什麼都不做，不產生任何登入
+            _log("m2k-auto-renew-skip", reason="not_due")
+            ok, fails = True, 0
+        else:
+            _log("m2k-auto-renew-start")
+            ok = attempt(host, secret_path, key, gate_path, dry_run=a.dry_run,
+                         expiry_path=None if a.dry_run else expiry_path)
+            fails = 0 if ok else fails + 1
+            if fails >= 3:
+                _log("m2k-auto-renew-fail-repeated", count=str(fails))
         if once:
             return 0 if ok else 1
-        time.sleep(max(60, interval_h * 3600))
+        time.sleep(max(60, check_interval_h * 3600))
 
 
 if __name__ == "__main__":

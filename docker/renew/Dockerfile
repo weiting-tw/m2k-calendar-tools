@@ -5,7 +5,7 @@
 #   docker build -f docker/renew/Dockerfile -t m2k-gate-renew .
 #
 # 執行時掛兩個 volume（見 docs/deploy-nas.md）：
-#   /secret   只有這個容器用，放 seal_renew_secret.py 產生的 renew.enc
+#   /secret   只有這個容器用，放 seal_renew_secret.py 產生的 renew.enc，以及它自己記的 renew-expiry（要可寫）
 #   /data     與 m2k-calendar 主容器共用，寫入 gate-cookie（共用的只有結果，不是帳密）
 # 環境變數見 scripts/auto_renew_gate_cookie.py 檔頭。
 FROM python:3.12-slim
