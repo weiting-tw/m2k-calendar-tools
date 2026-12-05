@@ -143,6 +143,7 @@ scripts/renew_gate_cookie.py               # 正式覆寫
 拿得到解密金鑰（環境變數），加密檔放它專屬的 `/secret` volume；主容器完全不知道密碼或 TOTP 金鑰的
 存在，只共用 `/data`（sidecar 只往裡面寫通行證本身）。絕不印出密碼、TOTP 金鑰、算出的驗證碼、
 Cookie 內容，日誌只留分類後的失敗原因（`m2k-auto-renew-ok` / `m2k-auto-renew-fail stage=... reason=...`）。
+sidecar 的容器使用者刻意與主容器同為 UID 10001：共用的 `/data/gate-cookie` 是主容器使用者建的、權限 600，換成別的 UID 會寫不進去（`PermissionError`）。
 
 重拿時機像憑證 renew：只在「快到期」時才登入。每次登入成功，sidecar 都把通行證的到期時間記進
 `M2K_EXPIRY_FILE`（只有一個 epoch 數字，不含機密）；之後每個檢查週期只比對時間，離到期還遠就什麼都不做
