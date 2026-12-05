@@ -3625,4 +3625,60 @@ check("renew 腳本 gate_expiry：取閘門 cookie 中最早的到期時間，ke
 check("renew 腳本 gate_expiry：session cookie（expires 為 -1 或沒有）→ None",
       _rg.gate_expiry([{"name": "_oauth2_proxy_0", "value": "A", "domain": "mail.example.com", "expires": -1}], "mail.example.com") is None)
 
+# 33) totp.py：標準函式庫版 TOTP（RFC 6238），不吃 pyotp
+import importlib.util as _ilu33
+def _load33(name):
+    spec = _ilu33.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", f"{name}.py"))
+    mod = _ilu33.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+_totp = _load33("totp")
+# RFC 6238 Appendix B 官方測試向量（SHA1、8 碼、T=59 秒 → counter=1）：OTP=94287082
+check("totp.hotp：RFC 6238 官方測試向量（SHA1、counter=1、8 碼）", _totp.hotp(b"12345678901234567890", 1, digits=8) == "94287082")
+check("totp.totp：at=59 秒（30 秒窗，第 1 個窗）算出跟官方向量同一組 8 碼", _totp.totp(base64.b32encode(b"12345678901234567890").decode(), at=59, digits=8) == "94287082")
+check("totp.totp：6 碼是 8 碼去掉前兩碼取後 6 碼（同一組 HMAC，只是截斷位數不同）",
+      _totp.totp(base64.b32encode(b"12345678901234567890").decode(), at=59, digits=6) == "94287082"[-6:])
+check("totp.totp：base32 金鑰沒補 '=' 也能解（驗證器 App 常見格式）",
+      _totp.totp(base64.b32encode(b"12345678901234567890").decode().rstrip("="), at=59, digits=8) == "94287082")
+check("totp.totp：換一個 30 秒窗（at=89 仍是 counter=2，at=90 進 counter=3）結果不同",
+      _totp.totp(base64.b32encode(b"12345678901234567890").decode(), at=59) != _totp.totp(base64.b32encode(b"12345678901234567890").decode(), at=90))
+
+# 34) secret_seal.py：封存密碼／TOTP 金鑰用的 AES-GCM，與 bridge key 不同金鑰、不同 AAD
+_seal = _load33("secret_seal")
+_k1, _k2 = _seal.generate_key(), _seal.generate_key()
+check("secret_seal：每次 generate_key 都不同、長度 32 bytes", _k1 != _k2 and len(_k1) == 32)
+_payload = {"email": "a@b.test", "password": "hunter2", "totp_secret": "JBSWY3DPEHPK3PXP"}
+_blob = _seal.seal(_k1, _payload)
+check("secret_seal：seal 的密文不包含明文密碼或金鑰字串", b"hunter2" not in _blob and b"JBSWY3DPEHPK3PXP" not in _blob)
+check("secret_seal：unseal 用對的金鑰解回同樣內容", _seal.unseal(_k1, _blob) == _payload)
+_bad_key = None
+try: _seal.unseal(_k2, _blob)
+except Exception as e: _bad_key = e
+check("secret_seal：用錯的金鑰解 → 丟例外（不是回傳垃圾資料）", _bad_key is not None)
+_tampered = bytearray(_blob); _tampered[-1] ^= 1
+_bad_tamper = None
+try: _seal.unseal(_k1, bytes(_tampered))
+except Exception as e: _bad_tamper = e
+check("secret_seal：密文被竄改一個位元組 → 丟例外（GCM 的驗證標籤擋下，不是靜默解出錯資料）", _bad_tamper is not None)
+check("secret_seal：key_to_text／key_from_text 互轉一致", _seal.key_from_text(_seal.key_to_text(_k1)) == _k1)
+
+# 35) atomic_file.py：寫入保留舊檔、可還原、可清掉備份；不用真的 Docker/NAS 就能測
+_af = _load33("atomic_file")
+import tempfile as _tf35
+_d35 = _tf35.mkdtemp()
+_p35 = os.path.join(_d35, "gate-cookie")
+_af.atomic_write_backup(_p35, b"first", mode=0o600)
+check("atomic_file：第一次寫入，檔案存在、權限 600、沒有 .prev（還沒有舊檔可備份）",
+      open(_p35, "rb").read() == b"first" and oct(os.stat(_p35).st_mode & 0o777) == "0o600"
+      and not os.path.exists(_p35 + ".prev"))
+_af.atomic_write_backup(_p35, b"second")
+check("atomic_file：第二次寫入，新內容生效、舊內容留在 .prev",
+      open(_p35, "rb").read() == b"second" and open(_p35 + ".prev", "rb").read() == b"first")
+check("atomic_file：restore_backup 換回舊內容、回 True", _af.restore_backup(_p35) is True and open(_p35, "rb").read() == b"first")
+check("atomic_file：沒有 .prev 時 restore_backup 回 False、不丟例外", _af.restore_backup(_p35) is False)
+_af.atomic_write_backup(_p35, b"third")
+_af.cleanup_backup(_p35)
+check("atomic_file：cleanup_backup 把 .prev 清掉，重複呼叫不報錯", not os.path.exists(_p35 + ".prev"))
+_af.cleanup_backup(_p35)
+import shutil as _sh35; _sh35.rmtree(_d35, ignore_errors=True)
+
 print("\n全部通過 ✅")
