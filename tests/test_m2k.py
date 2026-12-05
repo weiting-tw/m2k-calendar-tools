@@ -3615,4 +3615,14 @@ check("renew 腳本 pick_gate：沒有閘門 cookie → 空字串（呼叫端不
 check("renew 腳本 host_matches：涵蓋子網域，不被『尾端相同』的別的網域騙過",
       _rg.host_matches(".example.com", "mail.example.com") and not _rg.host_matches("evil-example.com", "mail.example.com"))
 
+_ck32b = [
+    {"name": "_oauth2_proxy_0", "value": "A", "domain": "mail.example.com", "expires": 2000000000},
+    {"name": "_oauth2_proxy_1", "value": "B", "domain": "mail.example.com", "expires": 1900000000},
+    {"name": "key", "value": "K", "domain": ".example.com", "expires": 1000},
+    {"name": "_oauth2_proxy_0", "value": "O", "domain": "other.test", "expires": 5},
+]
+check("renew 腳本 gate_expiry：取閘門 cookie 中最早的到期時間，key 與別的網域不算", _rg.gate_expiry(_ck32b, "mail.example.com") == 1900000000)
+check("renew 腳本 gate_expiry：session cookie（expires 為 -1 或沒有）→ None",
+      _rg.gate_expiry([{"name": "_oauth2_proxy_0", "value": "A", "domain": "mail.example.com", "expires": -1}], "mail.example.com") is None)
+
 print("\n全部通過 ✅")

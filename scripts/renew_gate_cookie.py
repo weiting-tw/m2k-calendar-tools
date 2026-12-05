@@ -12,6 +12,11 @@
   4. 透過 SSH 寫進容器的 /data/gate-cookie（容器使用者、權限 600，先寫暫存檔、核對雜湊再蓋過去），
      從伺服器出口再驗一次，失敗就還原舊檔。通行證只在記憶體傳遞：本機不落檔、不印任何值。
 
+瀏覽器有兩種（--browser）：
+  playwright（預設）：在本機開一個有畫面的瀏覽器視窗，你得在那台電腦前面。
+  orca：用 Orca 內建瀏覽器開一個「臨時 profile」的分頁，你在 Orca 的畫面（含遠端）裡自己完成登入
+        （帳號、數字核准或密碼＋代碼），腳本不碰你的密碼；完成後自動取通行證，並把分頁與臨時 profile 都刪掉。
+
 設定（環境變數或參數；不寫死，這個檔案沒有任何組織專屬的值）：
   M2K_MAIL_HOST     webmail 主機名稱，例如 mail.example.com（--host）
   SMTP_USERNAME     登入 SSO 的帳號 email，用來自動填入（--email）；沒有就在視窗裡自己輸入
@@ -19,7 +24,8 @@
   M2K_NAS_CONTAINER 容器名稱，預設 m2k-calendar（--container）
   M2K_CHROMIUM      瀏覽器執行檔路徑；沒設就用 playwright install chromium 裝的那個（--chromium）
 
-需要：pip install playwright requests；playwright install chromium（或用 --chromium 指現成的）。
+需要：requests；playwright 模式另需 pip install playwright 與 playwright install chromium（或用 --chromium 指現成的）；
+      orca 模式需要 orca CLI。
 用法：scripts/renew_gate_cookie.py [--dry-run]    --dry-run 只取得並驗證通行證，不寫伺服器。
 """
 import argparse
@@ -59,6 +65,16 @@ def pick_gate(cookies, host):
     return "; ".join(pairs)
 
 
+def gate_expiry(cookies, host):
+    """閘門 cookie 中最早的到期時間（epoch 秒）；session cookie（沒有到期）或沒有閘門 cookie 回 None。"""
+    from m2kcal import gate_cookie
+    host = host.lower()
+    exp = [c.get("expires") for c in cookies
+           if host_matches(c.get("domain", ""), host) and gate_cookie(f"{c['name']}={c['value']}")]
+    exp = [e for e in exp if isinstance(e, (int, float)) and e > 0]
+    return int(min(exp)) if exp else None
+
+
 def gate_status(host, gate):
     """用通行證打 /oauth2/auth：202＝閘門認得、302／401＝不認。"""
     import requests
@@ -93,7 +109,7 @@ def _entra_step(page, email, state):
 
 
 def acquire(host, email, timeout, chromium=None):
-    """開拋棄式瀏覽器、等使用者核准，回閘門 cookie 字串。"""
+    """開拋棄式瀏覽器、等使用者核准，回 (閘門 cookie, 到期 epoch)。"""
     from playwright.sync_api import sync_playwright
     profile = tempfile.mkdtemp(prefix="m2k-gate-")
     try:
@@ -112,9 +128,10 @@ def acquire(host, email, timeout, chromium=None):
                         raise SystemExit("瀏覽器視窗被關掉了，已取消。")
                     url = urlparse(page.url)
                     if url.hostname == host and not url.path.startswith("/oauth2/"):
-                        gate = pick_gate(ctx.cookies(), host)
+                        cookies = ctx.cookies()
+                        gate = pick_gate(cookies, host)
                         if gate:
-                            return gate
+                            return gate, gate_expiry(cookies, host)
                     try:
                         _entra_step(page, email, state)
                     except Exception:               # 頁面正在換頁時的暫時性錯誤，下一輪再試
@@ -125,6 +142,47 @@ def acquire(host, email, timeout, chromium=None):
                 ctx.close()
     finally:
         shutil.rmtree(profile, ignore_errors=True)       # 整個 profile 刪掉，不留 SSO 登入狀態
+
+
+def _orca(*args, check=True):
+    """呼叫 orca CLI（--json），回 result；失敗 check=True 就結束，False 回 {}（收尾用）。"""
+    import json
+    r = subprocess.run(["orca", *args, "--json"], capture_output=True, text=True, timeout=90)
+    try:
+        d = json.loads(r.stdout)
+    except ValueError:
+        d = {"ok": False, "error": (r.stdout or r.stderr)[:200]}
+    if not d.get("ok"):
+        if check:
+            raise SystemExit(f"orca {' '.join(args[:2])} 失敗：{str(d.get('error'))[:200]}")
+        return {}
+    return d.get("result") or {}
+
+
+def acquire_orca(host, timeout):
+    """用 Orca 內建瀏覽器（臨時 profile）等使用者在 Orca 的分頁完成登入，回 (閘門 cookie, 到期 epoch)。"""
+    prof = _orca("tab", "profile", "create", "--label", f"m2k-gate-{int(time.time())}", "--scope", "isolated")["profile"]["id"]
+    page = None
+    try:
+        page = _orca("tab", "create", "--url", f"https://{host}/cgi-bin/login", "--profile", prof, "--focus")["browserPageId"]
+        print("已在 Orca 開啟分頁（臨時 profile）。請在該分頁完成 SSO 登入（帳號、核准或密碼＋代碼）……", flush=True)
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            me = next((t for t in _orca("tab", "list").get("tabs", []) if t.get("browserPageId") == page), None)
+            if me is None:
+                raise SystemExit("Orca 分頁被關掉了，已取消。")
+            u = urlparse(me.get("url", ""))
+            if u.hostname == host and not u.path.startswith("/oauth2/"):
+                cookies = _orca("cookie", "get", "--page", page).get("cookies", [])
+                gate = pick_gate(cookies, host)
+                if gate:
+                    return gate, gate_expiry(cookies, host)
+            time.sleep(2)
+        raise SystemExit(f"等了 {timeout} 秒還沒完成登入，已取消。")
+    finally:
+        if page:
+            _orca("tab", "close", "--page", page, check=False)
+        _orca("tab", "profile", "delete", "--profile", prof, check=False)     # 臨時 profile 連同 SSO 登入狀態一起刪
 
 
 _PATH = "export PATH=$PATH:/usr/local/bin:/usr/syno/bin"
@@ -185,6 +243,7 @@ def main(argv=None):
     ap.add_argument("--email", default=os.environ.get("SMTP_USERNAME", ""))
     ap.add_argument("--ssh", default=os.environ.get("M2K_NAS_SSH", ""))
     ap.add_argument("--container", default=os.environ.get("M2K_NAS_CONTAINER", "m2k-calendar"))
+    ap.add_argument("--browser", choices=("playwright", "orca"), default=os.environ.get("M2K_BROWSER", "playwright"))
     ap.add_argument("--chromium", default=os.environ.get("M2K_CHROMIUM", ""))
     ap.add_argument("--timeout", type=int, default=300, help="等你核准的秒數，預設 300")
     ap.add_argument("--dry-run", action="store_true", help="只取得並驗證通行證，不寫伺服器")
@@ -195,8 +254,14 @@ def main(argv=None):
         sys.exit("需要 --ssh 或環境變數 M2K_NAS_SSH（只想取得並驗證可加 --dry-run）")
     ssh_args = shlex.split(a.ssh)
 
-    gate = acquire(a.host, a.email, a.timeout, a.chromium or None)
+    if a.browser == "orca":
+        gate, expiry = acquire_orca(a.host, a.timeout)
+    else:
+        gate, expiry = acquire(a.host, a.email, a.timeout, a.chromium or None)
     print(f"已取得通行證（{len(gate)} 字元，不顯示內容）。驗證中……", flush=True)
+    if expiry:
+        left = (expiry - time.time()) / 86400
+        print(f"瀏覽器端標示的到期時間：{time.strftime('%Y-%m-%d %H:%M', time.localtime(expiry))}（約 {left:.1f} 天後）")
     st = gate_status(a.host, gate)
     if st != 202:
         sys.exit(f"閘門不認這組通行證（/oauth2/auth 回 {st}），沒有動伺服器上的檔案。")
