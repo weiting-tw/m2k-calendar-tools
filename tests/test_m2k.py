@@ -3681,4 +3681,83 @@ check("atomic_file：cleanup_backup 把 .prev 清掉，重複呼叫不報錯", n
 _af.cleanup_backup(_p35)
 import shutil as _sh35; _sh35.rmtree(_d35, ignore_errors=True)
 
+# 36) auto_renew_gate_cookie.py：attempt() 的各分支（不碰真的 Playwright，login_once 用假的換掉）
+_arg = _load33("auto_renew_gate_cookie")
+_rk36 = _seal.generate_key()
+_sd36 = _tf35.mkdtemp()
+_sf36 = os.path.join(_sd36, "renew.enc")
+open(_sf36, "wb").write(_seal.seal(_rk36, {"email": "a@x.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"}))
+_gf36 = os.path.join(_sd36, "gate-cookie")
+
+def _run36(login_fn, gate_status_fn, dry_run=False, secret_path=_sf36, key=_rk36, gate_path=_gf36):
+    _sv = (_arg.login_once, _arg.gate_status)
+    _arg.login_once, _arg.gate_status = login_fn, gate_status_fn
+    buf = _io.StringIO()
+    try:
+        with _ctxlib.redirect_stderr(buf):
+            ok = _arg.attempt("mail.example.test", secret_path, key, gate_path, dry_run=dry_run)
+    finally:
+        _arg.login_once, _arg.gate_status = _sv
+    return ok, buf.getvalue()
+
+_ok, _log36 = _run36(None, None, secret_path=os.path.join(_sd36, "missing.enc"))
+check("attempt：找不到密文檔 → False，日誌標 stage=secret", _ok is False and "m2k-auto-renew-fail" in _log36 and "stage=secret" in _log36)
+
+_ok, _log36 = _run36(None, None, key=_seal.generate_key())
+check("attempt：金鑰錯、解不開 → False，日誌標 reason=unseal_failed", _ok is False and "reason=unseal_failed" in _log36)
+
+_ok, _log36 = _run36(lambda *a: (_ for _ in ()).throw(RuntimeError("mfa", "otp_rejected_twice")), None)
+check("attempt：login_once 丟 RuntimeError(stage, reason) → False，日誌原樣帶出 stage／reason",
+      _ok is False and "stage=mfa" in _log36 and "reason=otp_rejected_twice" in _log36)
+
+_ok, _log36 = _run36(lambda *a: ("_oauth2_proxy_0=X", 1234567890), lambda host, gate: 302)
+check("attempt：登入成功但閘門不認（非 202）→ False，不寫檔、日誌標 stage=verify",
+      _ok is False and "stage=verify" in _log36 and not os.path.exists(_gf36))
+
+_ok, _log36 = _run36(lambda *a: ("_oauth2_proxy_0=X", 1234567890), lambda host, gate: 202, dry_run=True)
+check("attempt：--dry-run 驗證通過 → True，但不寫檔", _ok is True and not os.path.exists(_gf36) and "m2k-auto-renew-ok" in _log36)
+
+_calls36 = []
+def _gs_ok36(host, gate):
+    _calls36.append(gate); return 202
+_ok, _log36 = _run36(lambda *a: ("_oauth2_proxy_0=REAL", 1234567890), _gs_ok36)
+check("attempt：正式寫入成功 → True，檔案內容正確、日誌帶到期時間、沒有殘留 .prev",
+      _ok is True and open(_gf36, encoding="utf-8").read() == "_oauth2_proxy_0=REAL"
+      and "m2k-auto-renew-ok" in _log36 and not os.path.exists(_gf36 + ".prev"))
+check("attempt：寫入前後都用同一份內容再驗證一次閘門（寫入後重讀檔案去 /oauth2/auth）", _calls36 == ["_oauth2_proxy_0=REAL", "_oauth2_proxy_0=REAL"])
+
+_seq36 = iter([202, 500])      # 寫入前驗證過，寫入後重讀再驗一次卻失敗（例如寫壞了）
+_ok, _log36 = _run36(lambda *a: ("_oauth2_proxy_0=BAD", 1), lambda host, gate: next(_seq36))
+check("attempt：寫入後重新驗證失敗 → False、還原回上一份內容、日誌標 stage=write_verify",
+      _ok is False and "stage=write_verify" in _log36 and "restored=True" in _log36
+      and open(_gf36, encoding="utf-8").read() == "_oauth2_proxy_0=REAL")   # 還原回前一次成功寫入的內容
+import shutil as _sh36; _sh36.rmtree(_sd36, ignore_errors=True)
+
+# main()：連續失敗次數要正確累計、達門檻印一行好 grep 的 m2k-auto-renew-fail-repeated
+class _Stop36(Exception): pass
+_sv_main36 = (_arg.attempt, _arg.time.sleep)
+_arg.attempt = lambda *a, **k: False
+_n36 = [0]
+def _sleep36(secs):
+    _n36[0] += 1
+    if _n36[0] >= 3:
+        raise _Stop36()
+_arg.time.sleep = _sleep36
+os.environ["M2K_MAIL_HOST"] = "mail.example.test"; os.environ["M2K_RENEW_KEY"] = _seal.key_to_text(_rk36)
+os.environ.pop("M2K_RENEW_RUN_ONCE", None)
+_buf36 = _io.StringIO()
+try:
+    with _ctxlib.redirect_stderr(_buf36):
+        try:
+            _arg.main([])
+        except _Stop36:
+            pass
+finally:
+    _arg.attempt, _arg.time.sleep = _sv_main36
+    for k in ("M2K_MAIL_HOST", "M2K_RENEW_KEY"): os.environ.pop(k, None)
+_out36 = _buf36.getvalue()
+check("main()：每次都失敗 → 連續次數正確累計到 3（不是卡在 0 或 1）", "count=3" in _out36)
+check("main()：達到連續失敗門檻才印一次 fail-repeated（不是每次失敗都印）", _out36.count("m2k-auto-renew-fail-repeated") == 1)
+import shutil as _sh36; _sh36.rmtree(_sd36, ignore_errors=True)
+
 print("\n全部通過 ✅")
