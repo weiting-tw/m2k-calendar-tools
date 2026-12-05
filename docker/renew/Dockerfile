@@ -12,6 +12,9 @@ FROM python:3.12-slim
 
 WORKDIR /app
 COPY docker/renew/requirements.txt .
+# 瀏覽器裝進套件目錄本身（而非預設的 ~/.cache），不然 build 時用 root 裝好，
+# 之後用非 root 的 renew 使用者執行時因為家目錄不同、找不到瀏覽器執行檔
+ENV PLAYWRIGHT_BROWSERS_PATH=0
 RUN apt-get update && apt-get upgrade -y \
  && apt-get install -y --no-install-recommends libatomic1 \
  && pip install --no-cache-dir --upgrade pip \

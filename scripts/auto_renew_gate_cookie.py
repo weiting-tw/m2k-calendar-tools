@@ -43,11 +43,30 @@ def _log(tag, **fields):
           file=sys.stderr, flush=True)
 
 
+def _click_fast(el, timeout=5000):
+    """短逾時點擊；點不到就回 False，不要卡住等滿 Playwright 預設的 30 秒。"""
+    try:
+        el.click(timeout=timeout)
+        return True
+    except Exception:
+        return False
+
+
 def _find_otp_entry(page):
-    """MFA 畫面可能先給『核准要求』（推播）；要找到切去『輸入驗證碼』的入口。
+    """MFA 畫面可能先給『核准要求』（推播）；要找到切去其他驗證方式的入口。
     各種文字都試一次，抓不到就回 None 讓呼叫端照原畫面找驗證碼輸入框。"""
     for text in ("Use a different verification option", "I can't use my Microsoft Authenticator app right now",
                  "Sign in another way", "使用其他驗證方式", "其他驗證選項", "無法使用 Microsoft Authenticator"):
+        el = page.get_by_text(text, exact=False).first
+        if el.count() and el.is_visible():
+            return el
+    return None
+
+
+def _find_otp_menu_entry(page):
+    """上面那個連結點開的常常是驗證方式選單（核准推播／驗證碼／電話…），
+    要再點『使用驗證碼』這一項才會真的出現輸入框——只點第一層連結不夠。"""
+    for text in ("Use a verification code", "使用驗證碼", "輸入驗證碼"):
         el = page.get_by_text(text, exact=False).first
         if el.count() and el.is_visible():
             return el
@@ -62,12 +81,22 @@ def _otp_input(page):
     return None
 
 
-def _click_if_visible(page, selector):
+def _click_if_visible(page, selector, timeout=5000):
     el = page.query_selector(selector)
     if el and el.is_visible():
-        el.click()
-        return True
+        return _click_fast(el, timeout=timeout)
     return False
+
+
+def _submit_otp(page, timeout=8000):
+    """驗證碼畫面的送出鈕是 #idSubmit_SAOTCC_Continue（文字 Verify），
+    跟登入／密碼畫面共用的 #idSIButton9 是不同顆——實測點 idSIButton9 在這個畫面上
+    找不到元素、會一路等到逾時。沒找到才退回試 idSIButton9，以防其他 MFA 方式畫面用那顆。"""
+    for selector in ("#idSubmit_SAOTCC_Continue", "#idSIButton9"):
+        if page.query_selector(selector):
+            page.click(selector, timeout=timeout)
+            return
+    raise RuntimeError("mfa", "no_otp_submit_button")
 
 
 def login_once(host, email, password, totp_secret, timeout=120):
@@ -94,36 +123,52 @@ def login_once(host, email, password, totp_secret, timeout=120):
             page.click("#idSIButton9")
 
             deadline = time.time() + timeout
-            tried_switch, tried_retry = False, False
+            tried_switch, tried_menu, tried_retry = False, False, False
             while time.time() < deadline:
-                if _click_if_visible(page, "#idBtn_Back"):            # 「保持登入？」→ 否
-                    continue
-                otp = _otp_input(page)
-                if otp:
-                    code = totp_code(totp_secret)
-                    otp.fill(code)
-                    page.click("#idSIButton9")
-                    time.sleep(3)          # 讓頁面有機會換頁；下面用「otp 欄位還在不在」判斷有沒有被拒
-                    still = _otp_input(page)
-                    if still and not tried_retry:
-                        tried_retry = True
-                        time.sleep(31)        # 跨到下一個 30 秒窗再試一次，不要用同一組被拒的碼
+                try:
+                    if _click_if_visible(page, "#idBtn_Back"):        # 「保持登入？」→ 否
                         continue
-                    if still and tried_retry:
-                        raise RuntimeError("mfa", "otp_rejected_twice")
-                elif not tried_switch:
-                    tried_switch = True
-                    link = _find_otp_entry(page)
-                    if link:
-                        link.click()
-                        time.sleep(1)
-                    continue
-                if host in page.url and "/oauth2/" not in page.url:
-                    cookies = ctx.cookies()
-                    gate = pick_gate(cookies, host)
-                    if gate:
-                        return gate, gate_expiry(cookies, host)
-                time.sleep(1)
+                    otp = _otp_input(page)
+                    if otp:
+                        code = totp_code(totp_secret)
+                        otp.fill(code)
+                        _submit_otp(page)
+                        time.sleep(3)      # 讓頁面有機會換頁；下面用「otp 欄位還在不在」判斷有沒有被拒
+                        still = _otp_input(page)
+                        if still and not tried_retry:
+                            tried_retry = True
+                            time.sleep(31)    # 跨到下一個 30 秒窗再試一次，不要用同一組被拒的碼
+                            continue
+                        if still and tried_retry:
+                            raise RuntimeError("mfa", "otp_rejected_twice")
+                    elif not tried_switch:
+                        # 第一層：從『核准推播』畫面切到驗證方式選單（有時候點了就直接是驗證碼欄位，
+                        # 有時候只是打開選單，還要再點一次「使用驗證碼」——下面 tried_menu 處理那一步）
+                        tried_switch = True
+                        link = _find_otp_entry(page)
+                        if link:
+                            _click_fast(link)
+                            time.sleep(1)
+                        continue
+                    elif not tried_menu:
+                        tried_menu = True
+                        link = _find_otp_menu_entry(page)
+                        if link:
+                            _click_fast(link)
+                            time.sleep(1)
+                        continue
+                    if host in page.url and "/oauth2/" not in page.url:
+                        cookies = ctx.cookies()
+                        gate = pick_gate(cookies, host)
+                        if gate:
+                            return gate, gate_expiry(cookies, host)
+                    time.sleep(1)
+                except RuntimeError:
+                    raise
+                except Exception as e:
+                    # 這段都已經過了密碼頁，任何沒預期到的例外都算 mfa 階段，
+                    # 不要讓它逸出去被外層籠統標成 stage=login（之前的 bug，誤導排查方向）
+                    raise RuntimeError("mfa", type(e).__name__) from e
             raise RuntimeError("mfa", "timeout")
         finally:
             ctx.close()
