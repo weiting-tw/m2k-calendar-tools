@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
 """無人值守重拿共用 SSO 閘門通行證：密碼＋TOTP 一次性驗證碼都自動帶，不需要人核准。
 
-**這是刻意的風險取捨，不是預設路徑**——見專案記憶 m2k-nas-totp-autologin-decision：
-密碼與 MFA 金鑰放在同一處，等於把帳號的第二因素繞過；只有在「部署方（oauth2-proxy／Entra SSO）
-不支援其他授權方式、主管已核准、使用者自行負責」的前提下才做。一般情況請用 renew_gate_cookie.py
-（人工核准或手動輸入代碼）。
+**這是刻意的風險取捨，不是預設路徑**：密碼與 MFA 金鑰放在同一處，等於把帳號的第二因素繞過；
+只有在部署方（oauth2-proxy／Entra SSO）不支援 offline_access 或其他可自動化授權方式、確定要接受
+這個風險時才做。一般情況請用 renew_gate_cookie.py（人工核准或手動輸入代碼）。
 
 設計成跑在獨立的 sidecar 容器裡（Dockerfile 見 docker/renew/），與對外服務的 m2k-calendar
 主容器分開：只有這個容器拿得到解密金鑰（M2K_RENEW_KEY），加密檔（M2K_SECRET_FILE）放在
