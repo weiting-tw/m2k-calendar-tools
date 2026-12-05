@@ -17,8 +17,19 @@
   專屬 `/secret` volume 放密文，`/data` 與主容器共用（只寫入通行證本身）。本機 `docker build` 已驗證可建置
   （`python:3.12-slim` 需先裝 `libatomic1`，否則 playwright 內建的 node 執行不起來）；容器內以假密文路徑
   smoke test 過失敗路徑記錄正常、無洩漏。部署步驟見 `docs/deploy-nas.md`。
-- 單元測試＋mutation test 全過（含 `main()` 的連續失敗計數器）；尚未用真實帳密跑過完整 headless 登入流程，
-  也還沒部署到 NAS——要等使用者自己跑過 `seal_renew_secret.py`、提供真的密文後才能做端到端測試。
+- 單元測試＋mutation test 全過（含 `main()` 的連續失敗計數器）。**已用真實帳密＋TOTP 金鑰實機驗證過**：
+  使用者跑 `seal_renew_secret.py` 封存後，`--dry-run` 完整跑過一次 headless 登入＋MFA，6 秒內完成，
+  驗證閘門回 202。過程中抓到三個只有實機才會現形的 bug 並修掉：
+  (1) sidecar image 要設 `PLAYWRIGHT_BROWSERS_PATH=0`，不然 build 時用 root 裝的瀏覽器，執行時換成
+  非 root 使用者找不到；(2) 輸入驗證碼畫面的送出鈕是 `#idSubmit_SAOTCC_Continue`（文字 Verify），
+  跟登入／密碼畫面共用的 `#idSIButton9`是不同顆，點錯顆會卡到逾時；(3) 從『核准推播』切到『輸入驗證碼』
+  有時候要點兩層（先跳出選單，再點『使用驗證碼』），原本只設計點一層——同時把 MFA 階段的例外統一標成
+  `stage=mfa`，不要再讓逾時之類的例外逸出去被籠統標成 `stage=login` 誤導排查方向。
+  還沒部署到 NAS（目前只在本機 docker 驗證過）。
+- **診斷過程的風險紀錄**：為了抓上面這三個 bug，短時間內對同一個真實帳號送了好幾次自動化（headless）
+  登入嘗試（密碼都正確，卡在 MFA 階段）；這種「短時間、同一來源、無頭瀏覽器」的特徵是 Entra ID Protection
+  典型的風險登入訊號，使用者知情並選擇不先查帳號風險通知、直接修 code 再測。之後如果帳號出現異常登入告警，
+  這是可能原因之一。
 
 ## 2026-12-06（稍早）共用通行證的半自動重拿腳本
 - 實測閘門不重發 Cookie（`/oauth2/*`、首頁、GraphQL、行事曆 API 都沒有 Set-Cookie），通行證 7 天到期後只能重新登入 SSO；
