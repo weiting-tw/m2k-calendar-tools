@@ -3597,4 +3597,325 @@ finally:
     os.environ["M2K_GATE_COOKIE_FILE"] = "/nonexistent/gate-cookie"
     import shutil as _sh31; _sh31.rmtree(_gdir, ignore_errors=True)
 
+# 32) 半自動重拿通行證的腳本：只收 mail 主機的 _oauth2_proxy*，值夾帶分號等不合格的整個丟掉
+import importlib.util as _ilu32
+_spec32 = _ilu32.spec_from_file_location("renew_gate_cookie", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "renew_gate_cookie.py"))
+_rg = _ilu32.module_from_spec(_spec32); _spec32.loader.exec_module(_rg)
+_ck32 = [
+    {"name": "_oauth2_proxy_1", "value": "B", "domain": "mail.example.com"},
+    {"name": "_oauth2_proxy_0", "value": "A", "domain": ".example.com"},
+    {"name": "_oauth2_proxy_csrf", "value": "X", "domain": "mail.example.com"},
+    {"name": "key", "value": "K", "domain": ".example.com"},
+    {"name": "_oauth2_proxy_0", "value": "OTHER", "domain": "other.test"},
+    {"name": "_oauth2_proxy", "value": "bad;value", "domain": "mail.example.com"},
+]
+check("renew 腳本 pick_gate：只留 mail 主機的 _oauth2_proxy_N，依名稱排序；csrf、key、別的網域、值夾帶分號的都不要",
+      _rg.pick_gate(_ck32, "mail.example.com") == "_oauth2_proxy_0=A; _oauth2_proxy_1=B")
+check("renew 腳本 pick_gate：沒有閘門 cookie → 空字串（呼叫端不會去蓋掉伺服器上的檔案）", _rg.pick_gate([], "mail.example.com") == "")
+check("renew 腳本 host_matches：涵蓋子網域，不被『尾端相同』的別的網域騙過",
+      _rg.host_matches(".example.com", "mail.example.com") and not _rg.host_matches("evil-example.com", "mail.example.com"))
+
+_ck32b = [
+    {"name": "_oauth2_proxy_0", "value": "A", "domain": "mail.example.com", "expires": 2000000000},
+    {"name": "_oauth2_proxy_1", "value": "B", "domain": "mail.example.com", "expires": 1900000000},
+    {"name": "key", "value": "K", "domain": ".example.com", "expires": 1000},
+    {"name": "_oauth2_proxy_0", "value": "O", "domain": "other.test", "expires": 5},
+]
+check("renew 腳本 gate_expiry：取閘門 cookie 中最早的到期時間，key 與別的網域不算", _rg.gate_expiry(_ck32b, "mail.example.com") == 1900000000)
+check("renew 腳本 gate_expiry：session cookie（expires 為 -1 或沒有）→ None",
+      _rg.gate_expiry([{"name": "_oauth2_proxy_0", "value": "A", "domain": "mail.example.com", "expires": -1}], "mail.example.com") is None)
+
+# 33) totp.py：標準函式庫版 TOTP（RFC 6238），不吃 pyotp
+import importlib.util as _ilu33
+def _load33(name):
+    spec = _ilu33.spec_from_file_location(name, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", f"{name}.py"))
+    mod = _ilu33.module_from_spec(spec); spec.loader.exec_module(mod)
+    return mod
+_totp = _load33("totp")
+# RFC 6238 Appendix B 官方測試向量（SHA1、8 碼、T=59 秒 → counter=1）：OTP=94287082
+check("totp.hotp：RFC 6238 官方測試向量（SHA1、counter=1、8 碼）", _totp.hotp(b"12345678901234567890", 1, digits=8) == "94287082")
+check("totp.totp：at=59 秒（30 秒窗，第 1 個窗）算出跟官方向量同一組 8 碼", _totp.totp(base64.b32encode(b"12345678901234567890").decode(), at=59, digits=8) == "94287082")
+check("totp.totp：6 碼是 8 碼去掉前兩碼取後 6 碼（同一組 HMAC，只是截斷位數不同）",
+      _totp.totp(base64.b32encode(b"12345678901234567890").decode(), at=59, digits=6) == "94287082"[-6:])
+check("totp.totp：base32 金鑰沒補 '=' 也能解（驗證器 App 常見格式）",
+      _totp.totp(base64.b32encode(b"12345678901234567890").decode().rstrip("="), at=59, digits=8) == "94287082")
+check("totp.totp：換一個 30 秒窗（at=89 仍是 counter=2，at=90 進 counter=3）結果不同",
+      _totp.totp(base64.b32encode(b"12345678901234567890").decode(), at=59) != _totp.totp(base64.b32encode(b"12345678901234567890").decode(), at=90))
+
+# 34) secret_seal.py：封存密碼／TOTP 金鑰用的 AES-GCM，與 bridge key 不同金鑰、不同 AAD
+_seal = _load33("secret_seal")
+_k1, _k2 = _seal.generate_key(), _seal.generate_key()
+check("secret_seal：每次 generate_key 都不同、長度 32 bytes", _k1 != _k2 and len(_k1) == 32)
+_payload = {"email": "a@b.test", "password": "hunter2", "totp_secret": "JBSWY3DPEHPK3PXP"}
+_blob = _seal.seal(_k1, _payload)
+check("secret_seal：seal 的密文不包含明文密碼或金鑰字串", b"hunter2" not in _blob and b"JBSWY3DPEHPK3PXP" not in _blob)
+check("secret_seal：unseal 用對的金鑰解回同樣內容", _seal.unseal(_k1, _blob) == _payload)
+_bad_key = None
+try: _seal.unseal(_k2, _blob)
+except Exception as e: _bad_key = e
+check("secret_seal：用錯的金鑰解 → 丟例外（不是回傳垃圾資料）", _bad_key is not None)
+_tampered = bytearray(_blob); _tampered[-1] ^= 1
+_bad_tamper = None
+try: _seal.unseal(_k1, bytes(_tampered))
+except Exception as e: _bad_tamper = e
+check("secret_seal：密文被竄改一個位元組 → 丟例外（GCM 的驗證標籤擋下，不是靜默解出錯資料）", _bad_tamper is not None)
+check("secret_seal：key_to_text／key_from_text 互轉一致", _seal.key_from_text(_seal.key_to_text(_k1)) == _k1)
+
+# 35) atomic_file.py：寫入保留舊檔、可還原、可清掉備份；不用真的 Docker/NAS 就能測
+_af = _load33("atomic_file")
+import tempfile as _tf35
+_d35 = _tf35.mkdtemp()
+_p35 = os.path.join(_d35, "gate-cookie")
+_af.atomic_write_backup(_p35, b"first", mode=0o600)
+check("atomic_file：第一次寫入，檔案存在、權限 600、沒有 .prev（還沒有舊檔可備份）",
+      open(_p35, "rb").read() == b"first" and oct(os.stat(_p35).st_mode & 0o777) == "0o600"
+      and not os.path.exists(_p35 + ".prev"))
+_af.atomic_write_backup(_p35, b"second")
+check("atomic_file：第二次寫入，新內容生效、舊內容留在 .prev",
+      open(_p35, "rb").read() == b"second" and open(_p35 + ".prev", "rb").read() == b"first")
+check("atomic_file：restore_backup 換回舊內容、回 True", _af.restore_backup(_p35) is True and open(_p35, "rb").read() == b"first")
+check("atomic_file：沒有 .prev 時 restore_backup 回 False、不丟例外", _af.restore_backup(_p35) is False)
+_af.atomic_write_backup(_p35, b"third")
+_af.cleanup_backup(_p35)
+check("atomic_file：cleanup_backup 把 .prev 清掉，重複呼叫不報錯", not os.path.exists(_p35 + ".prev"))
+_af.cleanup_backup(_p35)
+import shutil as _sh35; _sh35.rmtree(_d35, ignore_errors=True)
+
+# 36) auto_renew_gate_cookie.py：attempt() 的各分支（不碰真的 Playwright，login_once 用假的換掉）
+_arg = _load33("auto_renew_gate_cookie")
+_rk36 = _seal.generate_key()
+_sd36 = _tf35.mkdtemp()
+_sf36 = os.path.join(_sd36, "renew.enc")
+open(_sf36, "wb").write(_seal.seal(_rk36, {"email": "a@x.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"}))
+_gf36 = os.path.join(_sd36, "gate-cookie")
+
+def _run36(login_fn, gate_status_fn, dry_run=False, secret_path=_sf36, key=_rk36, gate_path=_gf36):
+    _sv = (_arg.login_once, _arg.gate_status)
+    _arg.login_once, _arg.gate_status = login_fn, gate_status_fn
+    buf = _io.StringIO()
+    try:
+        with _ctxlib.redirect_stderr(buf):
+            ok = _arg.attempt("mail.example.test", secret_path, key, gate_path, dry_run=dry_run)
+    finally:
+        _arg.login_once, _arg.gate_status = _sv
+    return ok, buf.getvalue()
+
+_ok, _log36 = _run36(None, None, secret_path=os.path.join(_sd36, "missing.enc"))
+check("attempt：找不到密文檔 → False，日誌標 stage=secret", _ok is False and "m2k-auto-renew-fail" in _log36 and "stage=secret" in _log36)
+
+_ok, _log36 = _run36(None, None, key=_seal.generate_key())
+check("attempt：金鑰錯、解不開 → False，日誌標 reason=unseal_failed", _ok is False and "reason=unseal_failed" in _log36)
+
+_ok, _log36 = _run36(lambda *a: (_ for _ in ()).throw(RuntimeError("mfa", "otp_rejected_twice")), None)
+check("attempt：login_once 丟 RuntimeError(stage, reason) → False，日誌原樣帶出 stage／reason",
+      _ok is False and "stage=mfa" in _log36 and "reason=otp_rejected_twice" in _log36)
+
+_ok, _log36 = _run36(lambda *a: ("_oauth2_proxy_0=X", 1234567890), lambda host, gate: 302)
+check("attempt：登入成功但閘門不認（非 202）→ False，不寫檔、日誌標 stage=verify",
+      _ok is False and "stage=verify" in _log36 and not os.path.exists(_gf36))
+
+_ok, _log36 = _run36(lambda *a: ("_oauth2_proxy_0=X", 1234567890), lambda host, gate: 202, dry_run=True)
+check("attempt：--dry-run 驗證通過 → True，但不寫檔", _ok is True and not os.path.exists(_gf36) and "m2k-auto-renew-ok" in _log36)
+
+_calls36 = []
+def _gs_ok36(host, gate):
+    _calls36.append(gate); return 202
+_ok, _log36 = _run36(lambda *a: ("_oauth2_proxy_0=REAL", 1234567890), _gs_ok36)
+check("attempt：正式寫入成功 → True，檔案內容正確、日誌帶到期時間、沒有殘留 .prev",
+      _ok is True and open(_gf36, encoding="utf-8").read() == "_oauth2_proxy_0=REAL"
+      and "m2k-auto-renew-ok" in _log36 and not os.path.exists(_gf36 + ".prev"))
+check("attempt：寫入前後都用同一份內容再驗證一次閘門（寫入後重讀檔案去 /oauth2/auth）", _calls36 == ["_oauth2_proxy_0=REAL", "_oauth2_proxy_0=REAL"])
+
+_seq36 = iter([202, 500])      # 寫入前驗證過，寫入後重讀再驗一次卻失敗（例如寫壞了）
+_ok, _log36 = _run36(lambda *a: ("_oauth2_proxy_0=BAD", 1), lambda host, gate: next(_seq36))
+check("attempt：寫入後重新驗證失敗 → False、還原回上一份內容、日誌標 stage=write_verify",
+      _ok is False and "stage=write_verify" in _log36 and "restored=True" in _log36
+      and open(_gf36, encoding="utf-8").read() == "_oauth2_proxy_0=REAL")   # 還原回前一次成功寫入的內容
+import shutil as _sh36; _sh36.rmtree(_sd36, ignore_errors=True)
+
+# main()：連續失敗次數要正確累計、達門檻印一行好 grep 的 m2k-auto-renew-fail-repeated
+class _Stop36(Exception): pass
+_sv_main36 = (_arg.attempt, _arg.time.sleep)
+_arg.attempt = lambda *a, **k: False
+_n36 = [0]
+def _sleep36(secs):
+    _n36[0] += 1
+    if _n36[0] >= 3:
+        raise _Stop36()
+_arg.time.sleep = _sleep36
+os.environ["M2K_MAIL_HOST"] = "mail.example.test"; os.environ["M2K_RENEW_KEY"] = _seal.key_to_text(_rk36)
+_sd36b = _tf35.mkdtemp()
+os.environ["M2K_EXPIRY_FILE"] = os.path.join(_sd36b, "renew-expiry")
+os.environ.pop("M2K_RENEW_RUN_ONCE", None)
+_buf36 = _io.StringIO()
+try:
+    with _ctxlib.redirect_stderr(_buf36):
+        try:
+            _arg.main([])
+        except _Stop36:
+            pass
+finally:
+    _arg.attempt, _arg.time.sleep = _sv_main36
+    for k in ("M2K_MAIL_HOST", "M2K_RENEW_KEY", "M2K_EXPIRY_FILE"): os.environ.pop(k, None)
+_out36 = _buf36.getvalue()
+check("main()：每次都失敗 → 連續次數正確累計到 3（不是卡在 0 或 1）", "count=3" in _out36)
+check("main()：達到連續失敗門檻才印一次 fail-repeated（不是每次失敗都印）", _out36.count("m2k-auto-renew-fail-repeated") == 1)
+import shutil as _sh36; _sh36.rmtree(_sd36b, ignore_errors=True)
+
+# 37) _current_gate_valid()：像憑證一樣先問現有通行證還有沒有效，不涉及登入
+_sd37 = _tf35.mkdtemp()
+_gf37 = os.path.join(_sd37, "gate-cookie")
+_sv_gs37 = _arg.gate_status
+
+_arg.gate_status = lambda host, gate: 202
+check("_current_gate_valid：檔案不存在 → False（不會去打 gate_status）", _arg._current_gate_valid("h", os.path.join(_sd37, "missing")) is False)
+
+open(_gf37, "w", encoding="utf-8").write("")
+check("_current_gate_valid：檔案是空的 → False", _arg._current_gate_valid("h", _gf37) is False)
+
+open(_gf37, "w", encoding="utf-8").write("_oauth2_proxy_0=OLD")
+check("_current_gate_valid：有內容、gate_status 回 202 → True", _arg._current_gate_valid("h", _gf37) is True)
+
+_arg.gate_status = lambda host, gate: 302
+check("_current_gate_valid：有內容、gate_status 回非 202 → False", _arg._current_gate_valid("h", _gf37) is False)
+_arg.gate_status = _sv_gs37
+
+# _read_expiry／_write_expiry：只有到期 epoch 的小檔，壞掉當作沒記錄
+_ef37 = os.path.join(_sd37, "renew-expiry")
+check("_read_expiry：檔案不存在 → None", _arg._read_expiry(_ef37) is None)
+open(_ef37, "w").write("")
+check("_read_expiry：空檔 → None", _arg._read_expiry(_ef37) is None)
+open(_ef37, "w").write("garbage")
+check("_read_expiry：內容不是數字 → None", _arg._read_expiry(_ef37) is None)
+_arg._write_expiry(_ef37, 1234567890.5)
+check("_write_expiry → _read_expiry 來回一致", _arg._read_expiry(_ef37) == 1234567890.5)
+_arg._write_expiry(_ef37, None)
+check("_write_expiry：expiry 是 None（取不到到期時間）→ 不動原檔", _arg._read_expiry(_ef37) == 1234567890.5)
+_buf37w = _io.StringIO()
+with _ctxlib.redirect_stderr(_buf37w):
+    _arg._write_expiry(os.path.join(_sd37, "no-such-dir", "x"), 1.0)
+check("_write_expiry：寫不進去 → 不丟例外，日誌標 stage=expiry_write", "stage=expiry_write" in _buf37w.getvalue())
+
+# _should_renew：主動（快到期）＋保底（現有通行證不被認）
+_now37 = _arg.time.time()
+_H = 3600
+_arg.gate_status = lambda host, gate: 202
+open(_gf37, "w", encoding="utf-8").write("_oauth2_proxy_0=OLD")
+check("_should_renew：沒到期記錄 → True（先換一次把記錄建起來）", _arg._should_renew("h", _gf37, None, 24) is True)
+check("_should_renew：離到期還有 48h、margin 24h、通行證仍有效 → False（什麼都不做）",
+      _arg._should_renew("h", _gf37, _now37 + 48 * _H, 24) is False)
+check("_should_renew：離到期只剩 23h、已進入 24h margin → True（主動換，即使通行證此刻還有效）",
+      _arg._should_renew("h", _gf37, _now37 + 23 * _H, 24) is True)
+check("_should_renew：已經過了到期時間 → True", _arg._should_renew("h", _gf37, _now37 - 1, 24) is True)
+_arg.gate_status = lambda host, gate: 302
+check("_should_renew：記錄說還早、但閘門不認了（被提前撤銷）→ True（保底）",
+      _arg._should_renew("h", _gf37, _now37 + 48 * _H, 24) is True)
+_arg.gate_status = _sv_gs37
+
+# main()：離到期還遠就跳過，完全不呼叫 attempt（不登入，不產生風險偵測訊號）
+open(_gf37, "w", encoding="utf-8").write("_oauth2_proxy_0=OLD")
+_sv_attempt37, _sv_sleep37 = _arg.attempt, _arg.time.sleep
+
+
+class _Stop37(Exception):
+    pass
+
+
+def _run_main37(gate_status_fn, attempt_calls, dry_run_args=None, expiry=None):
+    open(_ef37, "w").write("" if expiry is None else str(expiry))
+    _arg.gate_status = gate_status_fn
+    _arg.attempt = lambda *a, **k: attempt_calls.append(k) or True
+    _arg.time.sleep = lambda secs: (_ for _ in ()).throw(_Stop37())
+    os.environ["M2K_MAIL_HOST"] = "mail.example.test"
+    os.environ["M2K_RENEW_KEY"] = _seal.key_to_text(_rk36)
+    os.environ["M2K_GATE_FILE"] = _gf37
+    os.environ["M2K_EXPIRY_FILE"] = _ef37
+    os.environ.pop("M2K_RENEW_RUN_ONCE", None)
+    buf = _io.StringIO()
+    try:
+        with _ctxlib.redirect_stderr(buf):
+            try:
+                _arg.main(dry_run_args or [])
+            except _Stop37:
+                pass
+    finally:
+        _arg.gate_status, _arg.attempt, _arg.time.sleep = _sv_gs37, _sv_attempt37, _sv_sleep37
+        for k in ("M2K_MAIL_HOST", "M2K_RENEW_KEY", "M2K_GATE_FILE", "M2K_EXPIRY_FILE"):
+            os.environ.pop(k, None)
+    return buf.getvalue()
+
+
+_calls37 = []
+_out37 = _run_main37(lambda host, gate: 202, _calls37, expiry=_now37 + 48 * _H)
+check("main()：離到期還遠且通行證有效 → 跳過，不呼叫 attempt，日誌標 skip reason=not_due",
+      _calls37 == [] and "m2k-auto-renew-skip" in _out37 and "reason=not_due" in _out37)
+
+_calls37b = []
+_out37b = _run_main37(lambda host, gate: 202, _calls37b, expiry=_now37 + 10 * _H)
+check("main()：進入到期前 margin（通行證此刻仍有效）→ 照樣呼叫 attempt 主動換，且把 expiry_path 傳進去",
+      len(_calls37b) == 1 and _calls37b[0].get("expiry_path") == _ef37 and "m2k-auto-renew-skip" not in _out37b)
+
+_calls37c = []
+_run_main37(lambda host, gate: 302, _calls37c, expiry=_now37 + 48 * _H)
+check("main()：記錄說還早但閘門不認了 → 呼叫 attempt（保底）", len(_calls37c) == 1)
+
+_calls37d = []
+_run_main37(lambda host, gate: 202, _calls37d, expiry=None)
+check("main()：沒有到期記錄（剛部署）→ 呼叫 attempt 建立記錄", len(_calls37d) == 1)
+
+_calls37e = []
+_run_main37(lambda host, gate: 202, _calls37e, dry_run_args=["--dry-run"], expiry=_now37 + 48 * _H)
+check("main()：--dry-run 強制跑一次、而且不帶 expiry_path（不能動到期記錄）",
+      len(_calls37e) == 1 and _calls37e[0].get("expiry_path") is None)
+
+# 到期時間寫不進去 → 啟動就擋掉，不然每個檢查週期都會當成沒記錄而重新登入
+_calls37f = []
+os.environ["M2K_MAIL_HOST"] = "mail.example.test"; os.environ["M2K_RENEW_KEY"] = _seal.key_to_text(_rk36)
+os.environ["M2K_EXPIRY_FILE"] = os.path.join(_sd37, "no-such-dir", "renew-expiry")
+_arg.attempt = lambda *a, **k: _calls37f.append(1) or True
+_arg.time.sleep = lambda secs: (_ for _ in ()).throw(_Stop37())     # 沒擋掉時別讓迴圈真的睡下去
+try:
+    try:
+        with _ctxlib.redirect_stderr(_io.StringIO()):
+            _arg.main([])
+        _exit37 = None
+    except _Stop37:
+        _exit37 = None
+    except SystemExit as e:
+        _exit37 = str(e)
+finally:
+    _arg.attempt, _arg.time.sleep = _sv_attempt37, _sv_sleep37
+    for k in ("M2K_MAIL_HOST", "M2K_RENEW_KEY", "M2K_EXPIRY_FILE"): os.environ.pop(k, None)
+check("main()：M2K_EXPIRY_FILE 不能寫 → 啟動就 exit（不進迴圈、不登入）",
+      _exit37 is not None and "M2K_EXPIRY_FILE" in _exit37 and _calls37f == [])
+
+# attempt()：成功才記到期時間；dry-run、失敗都不記
+_sd37a = _tf35.mkdtemp()
+_ef37a = os.path.join(_sd37a, "renew-expiry")
+_gf37a = os.path.join(_sd37a, "gate-cookie")
+_sec37a = os.path.join(_sd37a, "renew.enc")
+_rk37a = _seal.generate_key()
+open(_sec37a, "wb").write(_seal.seal(_rk37a, {"email": "a@example.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"}))
+
+
+def _run_attempt37(login_fn, gs_fn, **kw):
+    sv = (_arg.login_once, _arg.gate_status)
+    _arg.login_once, _arg.gate_status = login_fn, gs_fn
+    try:
+        with _ctxlib.redirect_stderr(_io.StringIO()):
+            return _arg.attempt("h", _sec37a, _rk37a, _gf37a, expiry_path=_ef37a, **kw)
+    finally:
+        _arg.login_once, _arg.gate_status = sv
+
+
+_run_attempt37(lambda *a: ("_oauth2_proxy_0=X", 1234567890.0), lambda h, g: 202, dry_run=True)
+check("attempt：--dry-run 成功也不寫到期記錄", not os.path.exists(_ef37a))
+_run_attempt37(lambda *a: ("_oauth2_proxy_0=X", 1234567890.0), lambda h, g: 302)
+check("attempt：驗證失敗不寫到期記錄", not os.path.exists(_ef37a))
+_ok37a = _run_attempt37(lambda *a: ("_oauth2_proxy_0=X", 1234567890.0), lambda h, g: 202)
+check("attempt：正式寫入且驗證成功 → 把這次的到期 epoch 記下來", _ok37a is True and _arg._read_expiry(_ef37a) == 1234567890.0)
+_sh37 = __import__("shutil"); _sh37.rmtree(_sd37a, ignore_errors=True)
+
+_sh37.rmtree(_sd37, ignore_errors=True)
+
 print("\n全部通過 ✅")

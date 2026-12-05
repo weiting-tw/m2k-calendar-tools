@@ -2,6 +2,41 @@
 
 最後更新：2026-09-21（使用者腳本合併 + 他人行事曆走排程端點）
 
+## 2026-12-06 共用通行證的全自動重拿（密碼＋TOTP，sidecar）
+- 採購的閘門軟體（oauth2-proxy／Entra SSO）不支援 offline_access 或其他可自動化的授權方式，是目前唯一能做到
+  無人值守重拿的路；推翻下面 2026-12-06 稍早「不做」的結論，改為把密碼＋TOTP 金鑰都封存起來自動帶。
+- 新增純函式模組：`scripts/totp.py`（RFC 6238，stdlib-only，驗過官方測試向量）、`scripts/secret_seal.py`
+  （AES-GCM 封存，`AAD` 與主服務的 `TokenCrypto` 分開，金鑰也分開）、`scripts/atomic_file.py`（寫暫存→備份舊檔
+  →原子換上，可還原）。`scripts/seal_renew_secret.py` 讓使用者在自己電腦上用 `getpass` 封存帳密＋TOTP 金鑰
+  （顯示算出的驗證碼讓使用者對照 Authenticator App 確認沒打錯），輸出 `.enc`＋`.key` 分開存放。
+- `scripts/auto_renew_gate_cookie.py`：headless 跑完整 SSO 登入（含 MFA 驗證碼輸入、跨 30 秒窗重試一次）、
+  寫入前後都驗證閘門認不認（`/oauth2/auth` 回 202）才覆寫，失敗就還原舊檔；日誌只留分類後的失敗原因
+  （`m2k-auto-renew-ok` / `m2k-auto-renew-fail stage=... reason=...`），絕不印密碼、TOTP 金鑰、驗證碼、Cookie。
+- 獨立 sidecar image（`docker/renew/`），與對外服務的 m2k-calendar 主容器分開：只有這個容器拿得到解密金鑰，
+  專屬 `/secret` volume 放密文，`/data` 與主容器共用（只寫入通行證本身）。本機 `docker build` 已驗證可建置
+  （`python:3.12-slim` 需先裝 `libatomic1`，否則 playwright 內建的 node 執行不起來）；容器內以假密文路徑
+  smoke test 過失敗路徑記錄正常、無洩漏。部署步驟見 `docs/deploy-nas.md`。
+- 單元測試＋mutation test 全過（含 `main()` 的連續失敗計數器）。**已用真實帳密＋TOTP 金鑰實機驗證過**：
+  使用者跑 `seal_renew_secret.py` 封存後，`--dry-run` 完整跑過一次 headless 登入＋MFA，6 秒內完成，
+  驗證閘門回 202。過程中抓到三個只有實機才會現形的 bug 並修掉：
+  (1) sidecar image 要設 `PLAYWRIGHT_BROWSERS_PATH=0`，不然 build 時用 root 裝的瀏覽器，執行時換成
+  非 root 使用者找不到；(2) 輸入驗證碼畫面的送出鈕是 `#idSubmit_SAOTCC_Continue`（文字 Verify），
+  跟登入／密碼畫面共用的 `#idSIButton9`是不同顆，點錯顆會卡到逾時；(3) 從『核准推播』切到『輸入驗證碼』
+  有時候要點兩層（先跳出選單，再點『使用驗證碼』），原本只設計點一層——同時把 MFA 階段的例外統一標成
+  `stage=mfa`，不要再讓逾時之類的例外逸出去被籠統標成 `stage=login` 誤導排查方向。
+  還沒部署到 NAS（目前只在本機 docker 驗證過）。
+- 重拿時機改成「快到期才換」（像憑證 renew）：登入成功時把通行證到期 epoch 記進 `M2K_EXPIRY_FILE`
+  （sidecar 專屬 volume），之後每個檢查週期（預設 6 小時）只比對時間，進入到期前 `M2K_RENEW_MARGIN_HOURS`
+  （預設 24）才登入；另外每次都打 `/oauth2/auth` 當保底（記錄不準或被提前撤銷時照樣會換）。沒有記錄（剛部署）
+  就先登入一次建記錄；到期記錄寫不進去會在啟動時直接結束，免得每個週期都當成沒記錄而重複登入。
+  `--dry-run` 不動到期記錄。測試含 mutation（拿掉 margin 判斷／保底／沒記錄分支／dry-run 隔離／啟動檢查各自會被抓到）。
+
+## 2026-12-06（稍早）共用通行證的半自動重拿腳本
+- 實測閘門不重發 Cookie（`/oauth2/*`、首頁、GraphQL、行事曆 API 都沒有 Set-Cookie），通行證 7 天到期後只能重新登入 SSO；
+  SSO 要手機數字核准，所以做 `scripts/renew_gate_cookie.py`：拋棄式瀏覽器 profile、自動填帳號與印數字、先驗證再覆寫伺服器檔案、失敗還原。
+- 當時不做「存密碼與 OTP 種子無人值守登入」：兩個因素放在同一處、風險遠大於現在只限 webmail 的通行證，也可能觸發風險偵測鎖帳號；
+  要全自動應由 IT 提供專用服務帳號或在閘門開 offline_access／cookie refresh。（後續評估風險可接受後改做，見上）
+
 ## 2026-12-04（深夜）部署端共用閘門通行證（1.25.0）
 - 一般使用者貼 Cookie 太難：管理者把整串 Cookie 存成 `/data/gate-cookie`（`M2K_GATE_COOKIE_FILE`），`m2kcal.shared_gate()` 只取
   `_oauth2_proxy*`（依 mtime／size 快取，檔案一改就生效）。**只共用通行證**，每人仍用自己的應用程式專用密碼換自己的 key，

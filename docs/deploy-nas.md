@@ -115,6 +115,68 @@ Docker Hub、有新版就自動拉取並重建容器（資料在 volume，不受
 | （選配）OAuth 登入頁的 webmail Cookie 必填 | 環境變數 `M2K_REQUIRE_COOKIE=1`（`true`／`yes`／`on` 亦可）。mail 前面有 SSO 閘門的部署用：使用者連接時必須貼含 `_oauth2_proxy_*` 的 Cookie，否則查同事行程一律被閘門擋；沒貼或貼的沒有閘門 cookie 會在登入頁當場退回。不設＝選填。改了要重建容器 |
 | （選配）全公司人名搜尋 | webmail 匯出公司通訊錄 CSV/vCard 放進容器可讀路徑，環境變數 `M2K_DIRECTORY_FILE` 指向它 |
 
+
+### 共用通行證到期時：半自動重拿
+
+共用閘門通行證的瀏覽器端效期是 7 天，閘門不會重發 Cookie（實測多個端點都沒有 Set-Cookie），到期必須重新登入 SSO，
+而 SSO 要在手機 Authenticator 輸入畫面上的數字，只能本人做。`scripts/renew_gate_cookie.py` 把其餘步驟自動化：
+開拋棄式瀏覽器（用完整個刪掉、不留 SSO 登入狀態）→ 自動填帳號並印出數字 → 你在手機核准 → 取出 `_oauth2_proxy*` →
+先驗證閘門認它（`/oauth2/auth` 回 202）才寫進容器的 `/data/gate-cookie`（先寫暫存檔、核對雜湊、保留舊檔，
+從伺服器出口再驗一次，失敗就還原）。通行證只在記憶體傳遞，本機不落檔、不印值。
+
+```
+pip install playwright requests && playwright install chromium     # 一次性
+export M2K_MAIL_HOST=<webmail 主機>  M2K_NAS_SSH="<ssh 參數，例如 -p 22 user@nas>"  SMTP_USERNAME=<SSO 帳號>
+scripts/renew_gate_cookie.py --dry-run     # 只取得並驗證，不寫伺服器
+scripts/renew_gate_cookie.py               # 正式覆寫
+```
+
+建議在到期前（約每 5 天）跑一次，不要等使用者看到「請通知管理者更新」。
+
+### 共用通行證到期時：全自動重拿（密碼＋TOTP，無人值守）
+
+**這是刻意的風險取捨，不是預設路徑**：把密碼與 MFA 金鑰放在同一處，等於把帳號的第二因素繞過；
+只有在部署方（oauth2-proxy／Entra SSO）不支援 offline_access 或其他可自動化授權方式、確定要接受
+這個風險時才做。一般情況請用上面的半自動重拿。
+
+架構：獨立的 sidecar 容器（`docker/renew/`），與對外服務的 m2k-calendar 主容器分開。只有這個容器
+拿得到解密金鑰（環境變數），加密檔放它專屬的 `/secret` volume；主容器完全不知道密碼或 TOTP 金鑰的
+存在，只共用 `/data`（sidecar 只往裡面寫通行證本身）。絕不印出密碼、TOTP 金鑰、算出的驗證碼、
+Cookie 內容，日誌只留分類後的失敗原因（`m2k-auto-renew-ok` / `m2k-auto-renew-fail stage=... reason=...`）。
+
+重拿時機像憑證 renew：只在「快到期」時才登入。每次登入成功，sidecar 都把通行證的到期時間記進
+`M2K_EXPIRY_FILE`（只有一個 epoch 數字，不含機密）；之後每個檢查週期只比對時間，離到期還遠就什麼都不做
+（`m2k-auto-renew-skip reason=not_due`），進入到期前 `M2K_RENEW_MARGIN_HOURS`（預設 24 小時）才登入換新的，
+舊的在真的失效前就已被取代，不會有空窗。另外每次檢查也會打一次 `/oauth2/auth` 確認現有通行證還被認
+（不涉及登入）；記錄的到期時間不準、或通行證被提前撤銷時，靠這一步補救。
+這樣自動化登入的頻率貼著通行證實際的 7 天效期，不會因為固定排程硬重拿而白白增加短時間重複登入的次數
+——這正是 Entra ID Protection 判斷風險登入的訊號之一。剛部署、還沒有到期記錄時，第一輪會登入一次把記錄建起來。
+
+```
+# 1. 在你自己的電腦上（不是 NAS）封存帳密＋TOTP 金鑰，全程 getpass 隱藏輸入
+scripts/seal_renew_secret.py --out /path/to/local/renew
+# 產生 renew.enc（密文）與 renew.key（解密金鑰），兩個分開存放
+
+# 2. 建置 sidecar image（context 是 repo 根目錄）
+docker build -f docker/renew/Dockerfile -t m2k-gate-renew .
+
+# 3. 把 renew.enc 放到 NAS 的專屬 volume（例如 m2k-renew-secret:/secret/renew.enc），
+#    renew.key 的內容設進容器環境變數 M2K_RENEW_KEY（不要放進 /data 或任何 volume 檔案）
+docker run -d --name m2k-gate-renew \
+  -e M2K_MAIL_HOST=<webmail 主機> \
+  -e M2K_RENEW_KEY=<renew.key 的內容> \
+  -v m2k-renew-secret:/secret \
+  -v m2k-data:/data \
+  m2k-gate-renew
+```
+
+環境變數（見 `scripts/auto_renew_gate_cookie.py` 檔頭）：`M2K_MAIL_HOST`（必填）、`M2K_RENEW_KEY`（必填）、
+`M2K_SECRET_FILE`（預設 `/secret/renew.enc`）、`M2K_GATE_FILE`（預設 `/data/gate-cookie`）、
+`M2K_EXPIRY_FILE`（預設 `/secret/renew-expiry`，放在 sidecar 專屬 volume，必須可寫，不能寫會在啟動時直接結束）、
+`M2K_RENEW_MARGIN_HOURS`（預設 24，到期前多久開始換；要大於檢查間隔）、
+`M2K_RENEW_CHECK_INTERVAL_HOURS`（預設 6，多久檢查一次；檢查本身不涉及登入）、
+`M2K_RENEW_RUN_ONCE`（真值只跑一次，手動測試或外部排程器用）。
+
 ## 五、安全注意事項
 
 - 伺服器**不儲存任何帳密**：憑證加密封在 token 內、每請求解密 pass-through。
