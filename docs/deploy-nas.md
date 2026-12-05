@@ -133,6 +133,39 @@ scripts/renew_gate_cookie.py               # 正式覆寫
 
 建議在到期前（約每 5 天）跑一次，不要等使用者看到「請通知管理者更新」。
 
+### 共用通行證到期時：全自動重拿（密碼＋TOTP，無人值守）
+
+**這是刻意的風險取捨，不是預設路徑**：把密碼與 MFA 金鑰放在同一處，等於把帳號的第二因素繞過；
+只有在「部署方（oauth2-proxy／Entra SSO）不支援其他授權方式、主管已核准、使用者自行負責」的前提下才做。
+一般情況請用上面的半自動重拿。
+
+架構：獨立的 sidecar 容器（`docker/renew/`），與對外服務的 m2k-calendar 主容器分開。只有這個容器
+拿得到解密金鑰（環境變數），加密檔放它專屬的 `/secret` volume；主容器完全不知道密碼或 TOTP 金鑰的
+存在，只共用 `/data`（sidecar 只往裡面寫通行證本身）。絕不印出密碼、TOTP 金鑰、算出的驗證碼、
+Cookie 內容，日誌只留分類後的失敗原因（`m2k-auto-renew-ok` / `m2k-auto-renew-fail stage=... reason=...`）。
+
+```
+# 1. 在你自己的電腦上（不是 NAS）封存帳密＋TOTP 金鑰，全程 getpass 隱藏輸入
+scripts/seal_renew_secret.py --out /path/to/local/renew
+# 產生 renew.enc（密文）與 renew.key（解密金鑰），兩個分開存放
+
+# 2. 建置 sidecar image（context 是 repo 根目錄）
+docker build -f docker/renew/Dockerfile -t m2k-gate-renew .
+
+# 3. 把 renew.enc 放到 NAS 的專屬 volume（例如 m2k-renew-secret:/secret/renew.enc），
+#    renew.key 的內容設進容器環境變數 M2K_RENEW_KEY（不要放進 /data 或任何 volume 檔案）
+docker run -d --name m2k-gate-renew \
+  -e M2K_MAIL_HOST=<webmail 主機> \
+  -e M2K_RENEW_KEY=<renew.key 的內容> \
+  -v m2k-renew-secret:/secret \
+  -v m2k-data:/data \
+  m2k-gate-renew
+```
+
+環境變數（見 `scripts/auto_renew_gate_cookie.py` 檔頭）：`M2K_MAIL_HOST`（必填）、`M2K_RENEW_KEY`（必填）、
+`M2K_SECRET_FILE`（預設 `/secret/renew.enc`）、`M2K_GATE_FILE`（預設 `/data/gate-cookie`）、
+`M2K_RENEW_INTERVAL_HOURS`（預設 24，通行證 7 天到期留足 margin）、`M2K_RENEW_RUN_ONCE`（真值只跑一次，手動測試或外部排程器用）。
+
 ## 五、安全注意事項
 
 - 伺服器**不儲存任何帳密**：憑證加密封在 token 內、每請求解密 pass-through。

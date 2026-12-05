@@ -2,11 +2,29 @@
 
 最後更新：2026-09-21（使用者腳本合併 + 他人行事曆走排程端點）
 
-## 2026-12-06 共用通行證的半自動重拿腳本
+## 2026-12-06 共用通行證的全自動重拿（密碼＋TOTP，sidecar）
+- 採購的閘門軟體（oauth2-proxy／Entra SSO）不支援 offline_access 或其他可自動化的授權方式，主管口頭核准
+  存密碼＋TOTP 金鑰做無人值守重拿，使用者自行負責（見專案記憶 `m2k-nas-totp-autologin-decision`）；推翻下面
+  2026-12-06 稍早「不做」的結論。
+- 新增純函式模組：`scripts/totp.py`（RFC 6238，stdlib-only，驗過官方測試向量）、`scripts/secret_seal.py`
+  （AES-GCM 封存，`AAD` 與主服務的 `TokenCrypto` 分開，金鑰也分開）、`scripts/atomic_file.py`（寫暫存→備份舊檔
+  →原子換上，可還原）。`scripts/seal_renew_secret.py` 讓使用者在自己電腦上用 `getpass` 封存帳密＋TOTP 金鑰
+  （顯示算出的驗證碼讓使用者對照 Authenticator App 確認沒打錯），輸出 `.enc`＋`.key` 分開存放。
+- `scripts/auto_renew_gate_cookie.py`：headless 跑完整 SSO 登入（含 MFA 驗證碼輸入、跨 30 秒窗重試一次）、
+  寫入前後都驗證閘門認不認（`/oauth2/auth` 回 202）才覆寫，失敗就還原舊檔；日誌只留分類後的失敗原因
+  （`m2k-auto-renew-ok` / `m2k-auto-renew-fail stage=... reason=...`），絕不印密碼、TOTP 金鑰、驗證碼、Cookie。
+- 獨立 sidecar image（`docker/renew/`），與對外服務的 m2k-calendar 主容器分開：只有這個容器拿得到解密金鑰，
+  專屬 `/secret` volume 放密文，`/data` 與主容器共用（只寫入通行證本身）。本機 `docker build` 已驗證可建置
+  （`python:3.12-slim` 需先裝 `libatomic1`，否則 playwright 內建的 node 執行不起來）；容器內以假密文路徑
+  smoke test 過失敗路徑記錄正常、無洩漏。部署步驟見 `docs/deploy-nas.md`。
+- 單元測試＋mutation test 全過（含 `main()` 的連續失敗計數器）；尚未用真實帳密跑過完整 headless 登入流程，
+  也還沒部署到 NAS——要等使用者自己跑過 `seal_renew_secret.py`、提供真的密文後才能做端到端測試。
+
+## 2026-12-06（稍早）共用通行證的半自動重拿腳本
 - 實測閘門不重發 Cookie（`/oauth2/*`、首頁、GraphQL、行事曆 API 都沒有 Set-Cookie），通行證 7 天到期後只能重新登入 SSO；
   SSO 要手機數字核准，所以做 `scripts/renew_gate_cookie.py`：拋棄式瀏覽器 profile、自動填帳號與印數字、先驗證再覆寫伺服器檔案、失敗還原。
-- 不做「存密碼與 OTP 種子無人值守登入」：兩個因素放在同一處、風險遠大於現在只限 webmail 的通行證，也可能觸發風險偵測鎖帳號；
-  要全自動應由 IT 提供專用服務帳號或在閘門開 offline_access／cookie refresh。
+- 當時不做「存密碼與 OTP 種子無人值守登入」：兩個因素放在同一處、風險遠大於現在只限 webmail 的通行證，也可能觸發風險偵測鎖帳號；
+  要全自動應由 IT 提供專用服務帳號或在閘門開 offline_access／cookie refresh。（後續主管核准後改做，見上）
 
 ## 2026-12-04（深夜）部署端共用閘門通行證（1.25.0）
 - 一般使用者貼 Cookie 太難：管理者把整串 Cookie 存成 `/data/gate-cookie`（`M2K_GATE_COOKIE_FILE`），`m2kcal.shared_gate()` 只取
