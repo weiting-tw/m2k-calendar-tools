@@ -2,6 +2,12 @@
 
 最後更新：2026-09-21（使用者腳本合併 + 他人行事曆走排程端點）
 
+## 2026-12-06 共用通行證的半自動重拿腳本
+- 實測閘門不重發 Cookie（`/oauth2/*`、首頁、GraphQL、行事曆 API 都沒有 Set-Cookie），通行證 7 天到期後只能重新登入 SSO；
+  SSO 要手機數字核准，所以做 `scripts/renew_gate_cookie.py`：拋棄式瀏覽器 profile、自動填帳號與印數字、先驗證再覆寫伺服器檔案、失敗還原。
+- 不做「存密碼與 OTP 種子無人值守登入」：兩個因素放在同一處、風險遠大於現在只限 webmail 的通行證，也可能觸發風險偵測鎖帳號；
+  要全自動應由 IT 提供專用服務帳號或在閘門開 offline_access／cookie refresh。
+
 ## 2026-12-04（深夜）部署端共用閘門通行證（1.25.0）
 - 一般使用者貼 Cookie 太難：管理者把整串 Cookie 存成 `/data/gate-cookie`（`M2K_GATE_COOKIE_FILE`），`m2kcal.shared_gate()` 只取
   `_oauth2_proxy*`（依 mtime／size 快取，檔案一改就生效）。**只共用通行證**，每人仍用自己的應用程式專用密碼換自己的 key，

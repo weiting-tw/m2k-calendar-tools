@@ -115,6 +115,24 @@ Docker Hub、有新版就自動拉取並重建容器（資料在 volume，不受
 | （選配）OAuth 登入頁的 webmail Cookie 必填 | 環境變數 `M2K_REQUIRE_COOKIE=1`（`true`／`yes`／`on` 亦可）。mail 前面有 SSO 閘門的部署用：使用者連接時必須貼含 `_oauth2_proxy_*` 的 Cookie，否則查同事行程一律被閘門擋；沒貼或貼的沒有閘門 cookie 會在登入頁當場退回。不設＝選填。改了要重建容器 |
 | （選配）全公司人名搜尋 | webmail 匯出公司通訊錄 CSV/vCard 放進容器可讀路徑，環境變數 `M2K_DIRECTORY_FILE` 指向它 |
 
+
+### 共用通行證到期時：半自動重拿
+
+共用閘門通行證的瀏覽器端效期是 7 天，閘門不會重發 Cookie（實測多個端點都沒有 Set-Cookie），到期必須重新登入 SSO，
+而 SSO 要在手機 Authenticator 輸入畫面上的數字，只能本人做。`scripts/renew_gate_cookie.py` 把其餘步驟自動化：
+開拋棄式瀏覽器（用完整個刪掉、不留 SSO 登入狀態）→ 自動填帳號並印出數字 → 你在手機核准 → 取出 `_oauth2_proxy*` →
+先驗證閘門認它（`/oauth2/auth` 回 202）才寫進容器的 `/data/gate-cookie`（先寫暫存檔、核對雜湊、保留舊檔，
+從伺服器出口再驗一次，失敗就還原）。通行證只在記憶體傳遞，本機不落檔、不印值。
+
+```
+pip install playwright requests && playwright install chromium     # 一次性
+export M2K_MAIL_HOST=<webmail 主機>  M2K_NAS_SSH="<ssh 參數，例如 -p 22 user@nas>"  SMTP_USERNAME=<SSO 帳號>
+scripts/renew_gate_cookie.py --dry-run     # 只取得並驗證，不寫伺服器
+scripts/renew_gate_cookie.py               # 正式覆寫
+```
+
+建議在到期前（約每 5 天）跑一次，不要等使用者看到「請通知管理者更新」。
+
 ## 五、安全注意事項
 
 - 伺服器**不儲存任何帳密**：憑證加密封在 token 內、每請求解密 pass-through。

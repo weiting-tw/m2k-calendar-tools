@@ -3597,4 +3597,22 @@ finally:
     os.environ["M2K_GATE_COOKIE_FILE"] = "/nonexistent/gate-cookie"
     import shutil as _sh31; _sh31.rmtree(_gdir, ignore_errors=True)
 
+# 32) 半自動重拿通行證的腳本：只收 mail 主機的 _oauth2_proxy*，值夾帶分號等不合格的整個丟掉
+import importlib.util as _ilu32
+_spec32 = _ilu32.spec_from_file_location("renew_gate_cookie", os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "scripts", "renew_gate_cookie.py"))
+_rg = _ilu32.module_from_spec(_spec32); _spec32.loader.exec_module(_rg)
+_ck32 = [
+    {"name": "_oauth2_proxy_1", "value": "B", "domain": "mail.example.com"},
+    {"name": "_oauth2_proxy_0", "value": "A", "domain": ".example.com"},
+    {"name": "_oauth2_proxy_csrf", "value": "X", "domain": "mail.example.com"},
+    {"name": "key", "value": "K", "domain": ".example.com"},
+    {"name": "_oauth2_proxy_0", "value": "OTHER", "domain": "other.test"},
+    {"name": "_oauth2_proxy", "value": "bad;value", "domain": "mail.example.com"},
+]
+check("renew 腳本 pick_gate：只留 mail 主機的 _oauth2_proxy_N，依名稱排序；csrf、key、別的網域、值夾帶分號的都不要",
+      _rg.pick_gate(_ck32, "mail.example.com") == "_oauth2_proxy_0=A; _oauth2_proxy_1=B")
+check("renew 腳本 pick_gate：沒有閘門 cookie → 空字串（呼叫端不會去蓋掉伺服器上的檔案）", _rg.pick_gate([], "mail.example.com") == "")
+check("renew 腳本 host_matches：涵蓋子網域，不被『尾端相同』的別的網域騙過",
+      _rg.host_matches(".example.com", "mail.example.com") and not _rg.host_matches("evil-example.com", "mail.example.com"))
+
 print("\n全部通過 ✅")
