@@ -143,6 +143,7 @@ scripts/renew_gate_cookie.py               # 正式覆寫
 拿得到解密金鑰（環境變數），加密檔放它專屬的 `/secret` volume；主容器完全不知道密碼或 TOTP 金鑰的
 存在，只共用 `/data`（sidecar 只往裡面寫通行證本身）。絕不印出密碼、TOTP 金鑰、算出的驗證碼、
 Cookie 內容，日誌只留分類後的失敗原因（`m2k-auto-renew-ok` / `m2k-auto-renew-fail stage=... reason=...`）。
+sidecar 的容器使用者刻意與主容器同為 UID 10001：共用的 `/data/gate-cookie` 是主容器使用者建的、權限 600，換成別的 UID 會寫不進去（`PermissionError`）。
 
 重拿時機像憑證 renew：只在「快到期」時才登入。每次登入成功，sidecar 都把通行證的到期時間記進
 `M2K_EXPIRY_FILE`（只有一個 epoch 數字，不含機密）；之後每個檢查週期只比對時間，離到期還遠就什麼都不做
@@ -151,14 +152,16 @@ Cookie 內容，日誌只留分類後的失敗原因（`m2k-auto-renew-ok` / `m2
 （不涉及登入）；記錄的到期時間不準、或通行證被提前撤銷時，靠這一步補救。
 這樣自動化登入的頻率貼著通行證實際的 7 天效期，不會因為固定排程硬重拿而白白增加短時間重複登入的次數
 ——這正是 Entra ID Protection 判斷風險登入的訊號之一。剛部署、還沒有到期記錄時，第一輪會登入一次把記錄建起來。
+網路暫時不通時不會因此去登入（檢查查不到就當作還有效，下一輪再查）；登入拿到的 cookie 若沒帶到期時間，改用 7 天的保守估計寫入記錄（日誌 `m2k-auto-renew-warn stage=expiry`），不然每個檢查週期都會重新登入。
 
 ```
 # 1. 在你自己的電腦上（不是 NAS）封存帳密＋TOTP 金鑰，全程 getpass 隱藏輸入
 scripts/seal_renew_secret.py --out /path/to/local/renew
 # 產生 renew.enc（密文）與 renew.key（解密金鑰），兩個分開存放
 
-# 2. 建置 sidecar image（context 是 repo 根目錄）
-docker build -f docker/renew/Dockerfile -t m2k-gate-renew .
+# 2. 取得 sidecar image（CI 隨主 image 同版號發佈，不含任何機密）
+docker pull a26007565/m2k-gate-renew:latest      # 要固定版本就用 :1.26.0 之類的版號 tag
+# 想自己從原始碼建置：docker build -f docker/renew/Dockerfile -t a26007565/m2k-gate-renew .（context 是 repo 根目錄）
 
 # 3. 把 renew.enc 放到 NAS 的專屬 volume（例如 m2k-renew-secret:/secret/renew.enc），
 #    renew.key 的內容設進容器環境變數 M2K_RENEW_KEY（不要放進 /data 或任何 volume 檔案）
@@ -167,7 +170,7 @@ docker run -d --name m2k-gate-renew \
   -e M2K_RENEW_KEY=<renew.key 的內容> \
   -v m2k-renew-secret:/secret \
   -v m2k-data:/data \
-  m2k-gate-renew
+  a26007565/m2k-gate-renew:latest
 ```
 
 環境變數（見 `scripts/auto_renew_gate_cookie.py` 檔頭）：`M2K_MAIL_HOST`（必填）、`M2K_RENEW_KEY`（必填）、

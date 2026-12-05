@@ -3918,4 +3918,90 @@ _sh37 = __import__("shutil"); _sh37.rmtree(_sd37a, ignore_errors=True)
 
 _sh37.rmtree(_sd37, ignore_errors=True)
 
+# 38) 網路不通／cookie 沒帶到期時間：不能崩潰、也不能因此每個檢查週期都重新登入
+def _boom38(*a, **k):
+    raise OSError("connection timed out")
+
+
+check("_gate_status：gate_status 丟例外 → 回 None（不往外丟）",
+      (lambda: (setattr(_arg, "gate_status", _boom38), _arg._gate_status("h", "g"))[1])() is None)
+_arg.gate_status = lambda host, gate: 202
+check("_gate_status：正常時原樣回傳狀態碼", _arg._gate_status("h", "g") == 202)
+_arg.gate_status = _sv_gs37
+
+_sd38 = _tf35.mkdtemp()
+_gf38 = os.path.join(_sd38, "gate-cookie")
+open(_gf38, "w", encoding="utf-8").write("_oauth2_proxy_0=OLD")
+_arg.gate_status = _boom38
+_buf38 = _io.StringIO()
+with _ctxlib.redirect_stderr(_buf38):
+    _v38 = _arg._current_gate_valid("h", _gf38)
+check("_current_gate_valid：查詢時網路不通 → 當作還有效（不因此強迫登入），日誌標 stage=check reason=network",
+      _v38 is True and "stage=check" in _buf38.getvalue() and "reason=network" in _buf38.getvalue())
+_arg.gate_status = _sv_gs37
+
+_ef38 = os.path.join(_sd38, "renew-expiry")
+_sec38 = os.path.join(_sd38, "renew.enc")
+_rk38 = _seal.generate_key()
+open(_sec38, "wb").write(_seal.seal(_rk38, {"email": "a@example.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"}))
+
+
+def _run_attempt38(login_fn, gs_fn, **kw):
+    sv = (_arg.login_once, _arg.gate_status)
+    _arg.login_once, _arg.gate_status = login_fn, gs_fn
+    buf = _io.StringIO()
+    try:
+        with _ctxlib.redirect_stderr(buf):
+            ok = _arg.attempt("h", _sec38, _rk38, _gf38, expiry_path=_ef38, **kw)
+    finally:
+        _arg.login_once, _arg.gate_status = sv
+    return ok, buf.getvalue()
+
+
+open(_gf38, "w", encoding="utf-8").write("_oauth2_proxy_0=OLD")
+_ok, _log38 = _run_attempt38(lambda *a: ("_oauth2_proxy_0=NEW", 1234567890.0), _boom38)
+check("attempt：登入後第一次驗證遇到網路錯誤 → 回 False（不崩潰），標 stage=verify reason=network，不動原檔",
+      _ok is False and "stage=verify" in _log38 and "reason=network" in _log38
+      and open(_gf38, encoding="utf-8").read() == "_oauth2_proxy_0=OLD")
+
+_seq38 = iter([202])      # 寫入前驗證過；寫入後重讀再驗時網路不通（第二次呼叫丟例外）
+
+
+def _gs38(host, gate):
+    try:
+        return next(_seq38)
+    except StopIteration:
+        raise OSError("connection timed out")
+
+
+if os.path.exists(_ef38): os.remove(_ef38)
+_ok, _log38 = _run_attempt38(lambda *a: ("_oauth2_proxy_0=NEW", 1234567890.0), _gs38)
+check("attempt：寫入後重新驗證時網路不通，但檔案內容完整 → 視為成功（不還原、也不重複登入），到期記錄照寫",
+      _ok is True and open(_gf38, encoding="utf-8").read() == "_oauth2_proxy_0=NEW"
+      and _arg._read_expiry(_ef38) == 1234567890.0 and "m2k-auto-renew-ok" in _log38)
+
+# 寫入後重讀的內容跟預期不同（寫壞了）又剛好網路不通 → 不能放行
+_orig_write38 = _arg.atomic_write_backup
+_arg.atomic_write_backup = lambda path, data, **k: _orig_write38(path, b"CORRUPT", **k)
+open(_gf38, "w", encoding="utf-8").write("_oauth2_proxy_0=OLD")
+_seq38 = iter([202])
+_ok, _log38 = _run_attempt38(lambda *a: ("_oauth2_proxy_0=NEW", 1234567890.0), _gs38)
+_arg.atomic_write_backup = _orig_write38
+check("attempt：寫入後內容跟預期不同、網路又不通 → False、還原舊內容、標 stage=write_verify reason=network",
+      _ok is False and "stage=write_verify" in _log38 and "reason=network" in _log38
+      and open(_gf38, encoding="utf-8").read() == "_oauth2_proxy_0=OLD")
+
+# cookie 沒帶到期時間（session cookie）→ 用保守的 7 天估計，仍要把記錄寫下來，否則每個檢查週期都會重新登入
+if os.path.exists(_ef38): os.remove(_ef38)
+_t0 = _arg.time.time()
+_ok, _log38 = _run_attempt38(lambda *a: ("_oauth2_proxy_0=NEW", None), lambda host, gate: 202)
+_exp38 = _arg._read_expiry(_ef38)
+check("attempt：登入拿到的到期時間是 None → 記下約 7 天後的估計值、日誌標 stage=expiry，不是什麼都不寫",
+      _ok is True and _exp38 is not None and abs(_exp38 - (_t0 + 7 * 86400)) < 60
+      and "stage=expiry" in _log38 and "reason=no_expiry_in_cookie" in _log38)
+_ok, _log38 = _run_attempt38(lambda *a: ("_oauth2_proxy_0=NEW", None), lambda host, gate: 202, dry_run=True)
+check("attempt：--dry-run 且到期時間是 None → 不會因為 None 而崩潰（日誌正常印出 ok）", _ok is True and "m2k-auto-renew-ok" in _log38)
+
+import shutil as _sh38; _sh38.rmtree(_sd38, ignore_errors=True)
+
 print("\n全部通過 ✅")

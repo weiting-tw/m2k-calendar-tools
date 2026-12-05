@@ -28,7 +28,9 @@ COPY src/m2kcal.py src/m2kcal.py
 COPY scripts/gate_cookie_lib.py scripts/secret_seal.py scripts/atomic_file.py scripts/totp.py \
      scripts/auto_renew_gate_cookie.py scripts/
 
-RUN useradd -r -u 10002 renew && mkdir -p /secret && chown renew /secret
+# UID 要跟主容器一樣（10001）：共用的 /data 與 gate-cookie 是主容器的使用者建的、權限 600，
+# 用別的 UID 寫不進去（實測 PermissionError: /data/gate-cookie.new）
+RUN useradd -r -u 10001 renew && mkdir -p /secret && chown renew /secret
 USER renew
 
 ENTRYPOINT ["python3", "scripts/auto_renew_gate_cookie.py"]

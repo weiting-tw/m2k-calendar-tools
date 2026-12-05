@@ -44,12 +44,24 @@ from totp import totp as totp_code      # noqa: E402
 
 UA = "Mozilla/5.0 (m2k-calendar)"
 _TRUE = ("1", "true", "yes", "on")
+# cookie 沒帶到期時間（session cookie）時的保守估計：閘門的通行證固定約 7 天。
+# 估錯了也不怕：每次檢查都會再問閘門認不認，不認就照樣重拿。
+_DEFAULT_LIFETIME_S = 7 * 86400
 
 
 def _log(tag, **fields):
     extra = " ".join(f"{k}={v}" for k, v in fields.items() if v != "")
     print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {tag}" + (f" {extra}" if extra else ""),
           file=sys.stderr, flush=True)
+
+
+def _gate_status(host, gate):
+    """gate_status 的包裝：逾時、連線錯誤回 None，不讓例外把整個 sidecar 弄崩
+    （崩了配上 restart policy 會立刻重啟，網路不穩時等於一直重複登入）。"""
+    try:
+        return gate_status(host, gate)
+    except Exception:
+        return None
 
 
 def _click_fast(el, timeout=5000):
@@ -224,9 +236,13 @@ def attempt(host, secret_path, key, gate_path, dry_run=False, expiry_path=None):
     finally:
         cred = None                    # 盡快丟掉明文密碼／TOTP 金鑰的參照
 
-    st = gate_status(host, gate)
+    if expiry is None:
+        expiry = time.time() + _DEFAULT_LIFETIME_S
+        _log("m2k-auto-renew-warn", stage="expiry", reason="no_expiry_in_cookie")
+
+    st = _gate_status(host, gate)
     if st != 202:
-        _log("m2k-auto-renew-fail", stage="verify", reason=f"http_{st}")
+        _log("m2k-auto-renew-fail", stage="verify", reason="network" if st is None else f"http_{st}")
         return False
     if dry_run:
         _log("m2k-auto-renew-ok", dry_run="1",
@@ -238,10 +254,14 @@ def attempt(host, secret_path, key, gate_path, dry_run=False, expiry_path=None):
     except OSError as e:
         _log("m2k-auto-renew-fail", stage="write", reason=type(e).__name__)
         return False
-    st2 = gate_status(host, open(gate_path, encoding="utf-8").read().strip())
+    written = open(gate_path, encoding="utf-8").read().strip()
+    st2 = _gate_status(host, written)
+    if st2 is None and written == gate.strip():
+        st2 = 202          # 網路剛好不通：登入後的驗證已經過了，這裡只剩「有沒有寫壞」，核對內容就夠
     if st2 != 202:
         restored = restore_backup(gate_path)
-        _log("m2k-auto-renew-fail", stage="write_verify", reason=f"http_{st2}", restored=str(restored))
+        _log("m2k-auto-renew-fail", stage="write_verify", reason="network" if st2 is None else f"http_{st2}",
+             restored=str(restored))
         return False
     cleanup_backup(gate_path)
     if expiry_path:
@@ -252,14 +272,19 @@ def attempt(host, secret_path, key, gate_path, dry_run=False, expiry_path=None):
 
 def _current_gate_valid(host, gate_path):
     """M2K_GATE_FILE 裡現有的通行證還有效嗎？只打一次 /oauth2/auth 確認（不涉及登入，
-    不會觸發 Entra 風險偵測），檔案不存在/讀不了/是空的都當作無效。"""
+    不會觸發 Entra 風險偵測），檔案不存在/讀不了/是空的都當作無效；打不通（網路）則當作有效。"""
     try:
         gate = open(gate_path, encoding="utf-8").read().strip()
     except OSError:
         return False
     if not gate:
         return False
-    return gate_status(host, gate) == 202
+    st = _gate_status(host, gate)
+    if st is None:
+        # 查不到不等於失效：網路不通時硬去登入只會白白多一筆失敗的登入，先當作還有效，下一輪再查
+        _log("m2k-auto-renew-warn", stage="check", reason="network")
+        return True
+    return st == 202
 
 
 def _should_renew(host, gate_path, known_expiry, margin_h):
