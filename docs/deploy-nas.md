@@ -127,8 +127,8 @@ Docker Hub、有新版就自動拉取並重建容器（資料在 volume，不受
 ```
 pip install playwright requests && playwright install chromium     # 一次性
 export M2K_MAIL_HOST=<webmail 主機>  M2K_NAS_SSH="<ssh 參數，例如 -p 22 user@nas>"  SMTP_USERNAME=<SSO 帳號>
-scripts/renew_gate_cookie.py --dry-run     # 只取得並驗證，不寫伺服器
-scripts/renew_gate_cookie.py               # 正式覆寫
+python3 scripts/renew_gate_cookie.py --dry-run     # 只取得並驗證，不寫伺服器
+python3 scripts/renew_gate_cookie.py               # 正式覆寫
 ```
 
 建議在到期前（約每 5 天）跑一次，不要等使用者看到「請通知管理者更新」。
@@ -156,7 +156,7 @@ sidecar 的容器使用者刻意與主容器同為 UID 10001：共用的 `/data/
 
 ```
 # 1. 在你自己的電腦上（不是 NAS）封存帳密＋TOTP 金鑰，全程 getpass 隱藏輸入
-scripts/seal_renew_secret.py --out /path/to/local/renew
+python3 scripts/seal_renew_secret.py --out /path/to/local/renew
 # 產生 renew.enc（密文）與 renew.key（解密金鑰），兩個分開存放
 
 # 2. 取得 sidecar image（CI 隨主 image 同版號發佈，不含任何機密）
@@ -179,6 +179,109 @@ docker run -d --name m2k-gate-renew \
 `M2K_RENEW_MARGIN_HOURS`（預設 24，到期前多久開始換；要大於檢查間隔）、
 `M2K_RENEW_CHECK_INTERVAL_HOURS`（預設 6，多久檢查一次；檢查本身不涉及登入）、
 `M2K_RENEW_RUN_ONCE`（真值只跑一次，手動測試或外部排程器用）。
+
+#### 帳號有通行金鑰（passkey）時
+
+帳號登記了通行金鑰後，Entra 對支援 WebAuthn 的瀏覽器會先顯示「臉部、指紋、PIN 或安全性金鑰」，送出帳號後不給密碼欄；
+容器裡沒有金鑰裝置，那一頁會一直停著（`login.microsoft.com/…/bridge/fido`），舊版會因此找不到密碼欄而失敗，
+與密碼對不對無關。1.27.0 起 sidecar 的瀏覽器不對頁面提供 WebAuthn，Entra 就退回一般的「Enter password」頁
+（容器實測：送出信箱後 `input[name=passwd]` 出現）。這只影響 sidecar 內的瀏覽器，不影響你自己的帳號與其他裝置。
+
+#### 失敗保護（三種模式共通）
+
+自動登入失敗時最怕的是無限重試：密碼被改掉卻沒人發現，每個檢查週期都用舊密碼登入，會觸發帳號鎖定與風險登入。
+所以：
+
+- 連續失敗 3 次就**暫停**（日誌 `m2k-auto-renew-skip reason=paused_after_failures`），次數存在 `M2K_EXPIRY_FILE.fails`，
+  `docker restart` 不會歸零；處理好原因後執行 `docker exec m2k-gate-renew python3 scripts/auto_renew_gate_cookie.py --reset-failures` 才恢復。
+- 每次登入前先把這一次記成一次失敗，成功才歸零。所以登入途中容器被砍、被重啟、程式丟出沒預期的例外，都不會讓
+  上限與冷卻失效。失敗紀錄寫不進去就不登入（`reason=state_unwritable`）；紀錄檔內容壞掉視為已暫停。
+- 偵測到密碼錯誤（`stage=login reason=wrong_password`）一次就暫停，不等第 3 次。這個判斷依登入頁的錯誤訊息元素，
+  尚未在實機驗證過；抓不到時 totp 會以 `stage=mfa reason=timeout`、approval／passwordless 會以
+  `stage=mfa reason=no_number_shown` 或 `approval_timeout` 等一般失敗計次，同樣最多 3 次。
+- 失敗後至少隔 12 小時才再試（`reason=retry_wait`），不論檢查間隔設多短。
+- **網路類失敗不計次**：還沒走到送出帳密就失敗的（連不上 SSO、頁面載入逾時，`stage=login` 的 `TimeoutError`／`Error`），
+  下個檢查週期（預設 6 小時）再試，不用等 12 小時、也不會讓 totp 部署因為一次斷網就永久暫停。
+- 這是對 totp 模式**新增**的行為（1.26.0 是無限重試）：連續 3 次帳密或 MFA 類失敗後會停下來，要自己處理。
+- 有設 Telegram 時，失敗、暫停、成功都會傳通知（只含 stage／reason，不含任何機密）。
+
+### 改用 Telegram 數字核准（不存 TOTP 金鑰）
+
+`M2K_RENEW_MODE=approval`：封存檔只放帳號與密碼，**NAS 上不存 TOTP 金鑰**。登入走到 Entra 的「核准登入要求」畫面時，
+sidecar 把畫面上的數字、哪個服務在要求登入、通行證何時到期，用 Telegram 傳給你，你看過內容後在手機
+Authenticator 輸入該數字。核准的是 Entra 自己的授權，Telegram 只負責「告訴你是誰在要」，sidecar 只對 Telegram
+**出站**（Bot 發訊息），不接收任何指令。
+
+因為要有人在場，approval 模式多了這些行為：
+
+- **預告**：每次登入前先傳一則預告（哪個服務、通行證剩多久），約 60 秒後才開始登入。預告傳不出去就不登入
+  （`reason=telegram_unreachable`，不算失敗），避免手機跳出一則你根本看不到內容的核准。
+- **只在白天要求**：`M2K_RENEW_ACTIVE_HOURS`（預設 `09:00-21:00`，時區看 `TZ`，例如 `TZ=Asia/Taipei`，沒設就是 UTC；
+  不支援跨午夜；設空字串＝不限制）。時段外只記 `reason=outside_active_hours`，不傳任何訊息。
+- **提早 48 小時開始問**（`M2K_RENEW_MARGIN_HOURS` 預設值，totp 模式是 24），到期前至少會遇到兩個白天。
+- **等你核准的時間**：`M2K_RENEW_APPROVAL_TIMEOUT_SECONDS`（預設 180）。Entra 自己的核准時限沒有實測過；
+  成功時日誌的 `login_s=` 是從開始登入到取得通行證的秒數，可以用來判斷這個值夠不夠。
+- Entra 重送數字時（數字變了）會再傳一則新的；sidecar 不會自己去按「重送」或切換驗證方式。
+
+```
+# 封存時 TOTP 金鑰那一欄直接按 Enter 留空，只封存帳號與密碼
+python3 scripts/seal_renew_secret.py --out /path/to/local/renew
+
+docker run -d --name m2k-gate-renew \
+  -e M2K_MAIL_HOST=<webmail 主機> \
+  -e M2K_RENEW_KEY=<renew.key 的內容> \
+  -e M2K_RENEW_MODE=approval \
+  -e M2K_TELEGRAM_BOT_TOKEN=<BotFather 給的 token> \
+  -e M2K_TELEGRAM_CHAT_ID=<你的 chat id> \
+  -e TZ=Asia/Taipei \
+  -v m2k-renew-secret:/secret -v m2k-data:/data \
+  a26007565/m2k-gate-renew:latest
+
+# 先確認 Telegram 收得到（只傳一則訊息，不登入）
+docker exec m2k-gate-renew python3 scripts/auto_renew_gate_cookie.py --notify-test
+# 真的登入一次但不寫通行證（手機會跳核准）
+docker exec m2k-gate-renew python3 scripts/auto_renew_gate_cookie.py --dry-run
+```
+
+**這個模式的限制要知道**：bot token 與密碼放在同一個容器，兩個一起外洩的人可以自己發起登入，還能用同一個 bot 傳出
+看起來正常的預告與數字，所以**預告不是身分證明**。核准前請確認：通行證確實快到期、你剛好在等這次重拿；
+有疑慮就拒絕，下一輪還會再問。
+
+幾個小細節：白天時段只在開始前檢查一次，時段結束前一刻開始的那次，核准可能晚幾分鐘；不要在常駐容器運作時另外
+執行 `--dry-run`（會同時有兩個登入、手機跳兩個數字）。
+它比存 TOTP 金鑰安全的地方在於：外洩後攻擊者仍然需要你親手輸入數字才能登入。
+
+### 無密碼模式（連密碼都不存）
+
+**先確認帳號真的有這條路**：帳號有啟用 Authenticator 的「手機登入」時（在 SSO 登入頁輸入 email 後，**不問密碼**、直接出現一個數字
+要你在手機輸入）才適用。2026-12-15 對一個帳號實測，登入頁的「選擇登入方式」只有通行金鑰與密碼兩項、沒有 Authenticator 核准，
+這個模式在那個帳號會以 `password_required` 暫停；這種帳號請改用 approval 模式。
+
+帳號可以走手機登入時，用 `M2K_RENEW_MODE=passwordless`：流程與 approval 相同，但 NAS 上沒有密碼、沒有 TOTP 金鑰，**也不需要加密封存檔與
+`M2K_RENEW_KEY`**——帳號 email 不是機密，直接用環境變數 `M2K_RENEW_EMAIL` 給；唯一的機密只剩 Telegram bot token（本來就是環境變數）。
+密碼之後怎麼換都不影響這個容器。
+
+```
+docker run -d --name m2k-gate-renew \
+  -e M2K_MAIL_HOST=<webmail 主機> \
+  -e M2K_RENEW_MODE=passwordless \
+  -e M2K_RENEW_EMAIL=<SSO 帳號> \
+  -e M2K_TELEGRAM_BOT_TOKEN=<BotFather 給的 token> \
+  -e M2K_TELEGRAM_CHAT_ID=<你的 chat id> \
+  -e TZ=Asia/Taipei \
+  -v m2k-renew-secret:/secret -v m2k-data:/data \
+  a26007565/m2k-gate-renew:latest
+```
+
+`/secret` volume 仍然需要（放到期時間與失敗次數，不含機密）。預告、白天時段、提早 48 小時、失敗保護與 approval 模式完全相同。
+
+**風險比 approval 模式更明確**：email 不是機密，所以只要 bot token 外洩，攻擊者就能自己發起無密碼登入，並用你信任的 bot 傳出
+預告與數字；你核准的話，他拿到的是完整的 Entra 登入，不只是閘門通行證。請把 token 當成登入憑證保管，核准前一樣先確認
+這次是你預期的重拿。
+
+**先確認帳號真的是無密碼**：用 `python3 scripts/renew_gate_cookie.py --dry-run`（半自動，只填 email）能出現數字，就代表這個帳號可以。
+若登入頁仍要求密碼，容器會以 `stage=login reason=password_required` 失敗並直接暫停（重試沒有意義），這時請改用 approval 模式。
+無密碼登入頁的實際行為、以及 Entra 的核准時限，都還沒有在這個容器上實機驗證過，第一次請先跑 `--dry-run`。
 
 ## 五、安全注意事項
 

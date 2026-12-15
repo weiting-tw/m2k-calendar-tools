@@ -2,6 +2,32 @@
 
 最後更新：2026-09-21（使用者腳本合併 + 他人行事曆走排程端點）
 
+## 2026-12-15 重拿 sidecar 新增數字核准與無密碼模式，並加上失敗保護
+- 版號 1.27.0。主服務程式沒變（`src/` 只有版號）；CI 會一併發佈 sidecar 新版。
+- `M2K_RENEW_MODE`：`totp`（預設，登入流程不變，失敗保護是新的，見下）、`approval`（封存檔只放帳號與密碼，不存 TOTP 金鑰；Entra 顯示數字時用
+  Telegram 傳給使用者，使用者在手機輸入）、`passwordless`（帳號啟用手機登入時，連密碼都不存，帳號用 `M2K_RENEW_EMAIL`，
+  不需要封存檔與 `M2K_RENEW_KEY`）。Telegram 只出站（Bot 發訊息），不接收指令；token 與例外內容不進日誌。
+- approval／passwordless 的行為：登入前先傳預告（傳不出去就不登入，不算失敗）、約 60 秒後才開始；只在白天時段
+  （`M2K_RENEW_ACTIVE_HOURS`，預設 09:00-21:00，時區看 `TZ`）；預設提早 48 小時開始；Entra 重送數字時再傳新的，
+  不自己按「重送」或切換驗證方式；無密碼帳號若登入頁仍要求密碼 → `password_required`。
+- 失敗保護（三種模式共通，**對 totp 是新行為**）：登入前先記成一次失敗、成功才歸零（途中崩潰或重啟也算數）；連續失敗 3 次暫停、
+  次數存 `M2K_EXPIRY_FILE.fails`（原子寫入，重啟不歸零，寫不進去就不登入，內容壞掉視為暫停）；失敗後至少隔 12 小時；
+  `wrong_password`／`password_required` 一次就暫停；還沒走到送出帳密的網路類失敗（login 階段 TimeoutError／Error）不計次、
+  下個檢查週期再試；`--reset-failures` 解除、`--notify-test` 只驗 Telegram。起因：密碼被改掉後舊密碼會每個檢查週期重試，
+  之前沒有上限。`m2k-auto-renew-ok` 日誌多了 `login_s=`。
+- 登入畫面判斷更保守：已登入要求網址的 hostname 等於 host（Entra 網址的 redirect_uri 參數也含 host，不能用子字串）、
+  只有確定是「保持登入？」畫面才按 `#idBtn_Back`、無密碼要連續兩次看到密碼欄才判 `password_required`；
+  檢查間隔必須小於時段長度；`RuntimeError` 參數不是兩個短識別字串時只留例外型別。
+- 容器內的瀏覽器不對頁面提供 WebAuthn：帳號登記通行金鑰後，Entra 會先顯示「臉部、指紋、PIN 或安全性金鑰」且不給密碼欄，
+  容器沒有金鑰裝置會一直停在那頁（`/bridge/fido`），舊版因此找不到密碼欄；隱藏後回到密碼頁（容器實測）。無密碼模式在該帳號實測
+  不可用（登入頁只有通行金鑰與密碼），會以 `password_required` 暫停。
+- 半自動腳本 `renew_gate_cookie.py --browser orca`：預設把 `SMTP_USERNAME`（或 `--email`）填進登入頁並按下一步。
+- `seal_renew_secret.py`：TOTP 金鑰可以留空（approval 用）。
+- 測試：新增 section 39（假頁面跑完整等核准流程、用假的 `playwright.sync_api` 測 `login_once` 的分流、`main()` 的
+  模式／時段／冷卻／暫停／預設值），對每個安全閥做 mutation 檢查。
+- **尚未實機驗證**：`#passwordError` 選擇器（密碼錯誤偵測；抓不到時退回一般失敗計次，同樣最多 3 次）、無密碼登入頁
+  實際畫面、Entra 核准時限（成功日誌的 `login_s=` 可用來判斷 `M2K_RENEW_APPROVAL_TIMEOUT_SECONDS` 夠不夠）。
+
 ## 2026-12-06 共用通行證的全自動重拿（密碼＋TOTP，sidecar）
 - 版號 1.26.0。主服務程式沒變（`src/` 只有版號）；升版同時讓 CI 把 sidecar 發佈成 `a26007565/m2k-gate-renew:<版號>`（與主 image 同版號、同樣已存在就跳過，排在主 image 之後，失敗不擋主 image），NAS 直接 pull、不必自己 build。
 - 採購的閘門軟體（oauth2-proxy／Entra SSO）不支援 offline_access 或其他可自動化的授權方式，是目前唯一能做到
