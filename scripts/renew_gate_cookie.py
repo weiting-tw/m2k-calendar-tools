@@ -26,7 +26,7 @@
 
 需要：requests；playwright 模式另需 pip install playwright 與 playwright install chromium（或用 --chromium 指現成的）；
       orca 模式需要 orca CLI。
-用法：scripts/renew_gate_cookie.py [--dry-run]    --dry-run 只取得並驗證通行證，不寫伺服器。
+用法：python3 scripts/renew_gate_cookie.py [--dry-run]    --dry-run 只取得並驗證通行證，不寫伺服器。
 """
 import argparse
 import hashlib
@@ -126,13 +126,37 @@ def _orca(*args, check=True):
     return d.get("result") or {}
 
 
-def acquire_orca(host, timeout):
-    """用 Orca 內建瀏覽器（臨時 profile）等使用者在 Orca 的分頁完成登入，回 (閘門 cookie, 到期 epoch)。"""
+def _orca_try(*args):
+    """呼叫 orca CLI，回 (成功?, 失敗原因)。原因只有 Orca 回的錯誤訊息（或例外型別），不含我們傳進去的值。"""
+    import json
+    try:
+        r = subprocess.run(["orca", *args, "--json"], capture_output=True, text=True, timeout=90)
+        d = json.loads(r.stdout)
+    except Exception as e:
+        return False, type(e).__name__
+    if d.get("ok"):
+        return True, ""
+    err = d.get("error") or {}
+    return False, str(err.get("message") or err.get("code") or "unknown")[:120]
+
+
+def acquire_orca(host, timeout, email=""):
+    """用 Orca 內建瀏覽器（臨時 profile）等使用者在 Orca 的分頁完成登入，回 (閘門 cookie, 到期 epoch)。
+    有帶 email 就先幫忙填進帳號欄並按下一步（帳號不是機密；抓不到欄位就算了，由使用者自己輸入）。"""
     prof = _orca("tab", "profile", "create", "--label", f"m2k-gate-{int(time.time())}", "--scope", "isolated")["profile"]["id"]
     page = None
     try:
         page = _orca("tab", "create", "--url", f"https://{host}/cgi-bin/login", "--profile", prof, "--focus")["browserPageId"]
         print("已在 Orca 開啟分頁（臨時 profile）。請在該分頁完成 SSO 登入（帳號、核准或密碼＋代碼）……", flush=True)
+        if not email:
+            print("沒有帳號可以自動填入（沒設 SMTP_USERNAME，也沒帶 --email），請在分頁自己輸入。", flush=True)
+        else:
+            box = 'input[name="loginfmt"]'
+            _orca_try("wait", "--page", page, "--selector", box, "--timeout", "30000")
+            filled, why = _orca_try("fill", "--page", page, "--selector", box, "--value", email)
+            if filled:
+                filled, why = _orca_try("click", "--page", page, "--selector", "#idSIButton9")
+            print("已把帳號填進登入頁並按下一步。" if filled else f"自動填入帳號沒成功（{why}），請在分頁自己輸入。", flush=True)
         deadline = time.time() + timeout
         while time.time() < deadline:
             me = next((t for t in _orca("tab", "list").get("tabs", []) if t.get("browserPageId") == page), None)
@@ -222,7 +246,7 @@ def main(argv=None):
     ssh_args = shlex.split(a.ssh)
 
     if a.browser == "orca":
-        gate, expiry = acquire_orca(a.host, a.timeout)
+        gate, expiry = acquire_orca(a.host, a.timeout, a.email)
     else:
         gate, expiry = acquire(a.host, a.email, a.timeout, a.chromium or None)
     print(f"已取得通行證（{len(gate)} 字元，不顯示內容）。驗證中……", flush=True)

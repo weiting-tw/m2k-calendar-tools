@@ -4103,9 +4103,31 @@ check("_parse_window：時區名稱不存在 → 丟例外（main 會轉成清�
 _ff39 = os.path.join(_sd39, "fails")
 check("_read_fails：檔案不存在 → (0, 0.0)", _arg._read_fails(_ff39) == (0, 0.0))
 open(_ff39, "w").write("garbage")
-check("_read_fails：內容壞掉 → (0, 0.0)", _arg._read_fails(_ff39) == (0, 0.0))
-_arg._write_fails(_ff39, 2, 1234.5)
-check("_write_fails → _read_fails 來回一致", _arg._read_fails(_ff39) == (2, 1234.5))
+check("_read_fails：內容壞掉 → 視為已暫停（寧可停下來讓人看，不能當成『沒失敗過』而繞過暫停）",
+      _arg._read_fails(_ff39) == (_arg._MAX_FAILURES, 0.0))
+open(_ff39, "w").write("")
+check("_read_fails：空檔（啟動時的可寫檢查會建出來的）→ (0, 0.0)", _arg._read_fails(_ff39) == (0, 0.0))
+check("_write_fails：成功回 True，_read_fails 讀回一致", _arg._write_fails(_ff39, 2, 1234.5) is True and _arg._read_fails(_ff39) == (2, 1234.5))
+_sv_replace39 = os.replace
+def _replace_boom39(a, b): raise OSError(28, "No space left on device")
+os.replace = _replace_boom39
+with _ctxlib.redirect_stderr(_io.StringIO()):
+    _wf39 = _arg._write_fails(_ff39, 9, 9.0)
+os.replace = _sv_replace39
+check("_write_fails：寫入途中失敗（例如磁碟滿）→ 回 False，原本的檔案內容還在（不會被清空而解除暫停）",
+      _wf39 is False and _arg._read_fails(_ff39) == (2, 1234.5))
+os.chmod(_ff39, 0)
+check("_read_fails：檔案在但讀不了 → 視為已暫停", _arg._read_fails(_ff39) == (_arg._MAX_FAILURES, 0.0) or os.geteuid() == 0)
+os.chmod(_ff39, 0o600)
+check("_transient：登入階段的 TimeoutError／Error（連不上、頁面逾時）→ 不計次；mfa、密碼錯誤、verify、write 等一律計次",
+      _arg._transient("login", "TimeoutError") and _arg._transient("login", "Error")
+      and not _arg._transient("mfa", "timeout") and not _arg._transient("login", "wrong_password")
+      and not _arg._transient("verify", "network") and not _arg._transient("write", "PermissionError") and not _arg._transient("", ""))
+check("_err_parts：我們自己的 (stage, reason) 原樣取出", tuple(_arg._err_parts(RuntimeError("mfa", "approval_timeout"))) == ("mfa", "approval_timeout"))
+check("_err_parts：參數不是兩個、或帶了空白／長文字的 RuntimeError → 只留例外型別，不帶內容",
+      _arg._err_parts(RuntimeError()) == ("login", "RuntimeError") and _arg._err_parts(RuntimeError("Event loop is closed")) == ("login", "RuntimeError")
+      and _arg._err_parts(RuntimeError("a b", "https://x/?token=SECRET")) == ("login", "RuntimeError")
+      and _arg._err_parts(RuntimeError(1, 2)) == ("login", "RuntimeError"))
 
 # --- _skip_reason：暫停／冷卻／時段 ---
 _N39 = 1_000_000.0
@@ -4162,7 +4184,9 @@ class _Page39:
         f = self.f
         if sel == "#idRichContext_DisplaySign" and f.get("number"):
             return _El39(f["number"])
-        if sel == "#idBtn_Back" and f.get("kmsi"):
+        if sel == "#KmsiDescription" and f.get("kmsi"):
+            return _El39("Stay signed in?")
+        if sel == "#idBtn_Back" and (f.get("kmsi") or f.get("back")):
             return _El39(on_click=lambda: (self.clicked.append("kmsi"), setattr(self, "i", self.i + 1)))
         if sel == "#passwordError" and f.get("wrong"):
             return _El39("incorrect")
@@ -4188,7 +4212,7 @@ _clock39 = [1000.0]
 _DONE39 = {"url": f"https://{_HOST39}/home"}
 
 
-def _run_wait39(frames, timeout=30, on_number="collect", page_cls=_Page39):
+def _run_wait39(frames, timeout=30, on_number="collect", page_cls=_Page39, passwordless=False):
     page = page_cls(frames)
     sv = (_arg.time.time, _arg.time.sleep)
     _clock39[0] = 1000.0
@@ -4200,13 +4224,17 @@ def _run_wait39(frames, timeout=30, on_number="collect", page_cls=_Page39):
     _arg.time.sleep = _sl
     seen = []
     cb = (lambda n: seen.append(n)) if on_number == "collect" else on_number
+    global _wlog39
+    buf = _io.StringIO()
     try:
         try:
-            res, err = _arg._wait_approval(page, _Ctx39(), _HOST39, cb, timeout), None
+            with _ctxlib.redirect_stderr(buf):
+                res, err = _arg._wait_approval(page, _Ctx39(), _HOST39, cb, timeout, passwordless=passwordless), None
         except RuntimeError as e:
             res, err = None, e.args
     finally:
         _arg.time.time, _arg.time.sleep = sv
+        _wlog39 = buf.getvalue()
     return res, err, seen, page
 
 
@@ -4223,6 +4251,18 @@ _res, _err, _seen, _ = _run_wait39([{"number": "42"}], timeout=5)
 check("_wait_approval：數字傳了但沒人核准 → (mfa, approval_timeout)", _err == ("mfa", "approval_timeout") and _seen == ["42"])
 _res, _err, _seen, _pg = _run_wait39([{"number": "42"}, {"kmsi": True}, _DONE39])
 check("_wait_approval：核准後出現『保持登入？』→ 按否，再取通行證", _pg.clicked == ["kmsi"] and _res is not None)
+check("_wait_approval：整段流程不往日誌寫任何東西（核准數字不會出現在日誌）", _wlog39 == "")
+_res, _err, _seen, _pg = _run_wait39([{"number": "42", "back": True}, _DONE39])
+check("_wait_approval：數字畫面上若有 #idBtn_Back（返回）但不是『保持登入？』→ 不點，否則會跳回上一步",
+      _pg.clicked == [] and _res is not None and _seen == ["42"])
+_res, _err, _seen, _pg = _run_wait39([{"pwd": True}], passwordless=True)
+check("_wait_approval（無密碼）：連續兩次看到密碼欄 → (login, password_required)", _err == ("login", "password_required"))
+_res, _err, _seen, _pg = _run_wait39([{"pwd": True}, {"number": "42"}, _DONE39], passwordless=True)
+check("_wait_approval（無密碼）：只有一瞬間看到密碼欄（換頁瞬間）→ 不誤判，照常等數字", _err is None and _res is not None and _seen == ["42"])
+_res, _err, _seen, _pg = _run_wait39([{"pwd": True}, {}, {"pwd": True}, {"number": "42"}, _DONE39], passwordless=True)
+check("_wait_approval（無密碼）：兩次看到之間隔了一次沒看到 → 計數歸零，不誤判", _err is None and _res is not None)
+_res, _err, _seen, _pg = _run_wait39([{"pwd": True}, {"pwd": True}, _DONE39], passwordless=False)
+check("_wait_approval（有密碼的 approval）：密碼欄不算錯（那是上一步的事），照常等", _err is None and _res is not None)
 
 
 def _raise_not_sent39(n):
@@ -4246,6 +4286,9 @@ check("_wrong_password：看得到 #passwordError → True；沒有 → False",
 _pg_other = _Page39([{"url": "https://other.example.test/home"}])
 _pg_oauth = _Page39([{"url": f"https://{_HOST39}/oauth2/callback"}])
 check("_signed_in_gate：回到 host 且有閘門 cookie → (cookie, 到期)", _arg._signed_in_gate(_Page39([_DONE39]), _Ctx39(), _HOST39) == ("_oauth2_proxy_0=G", 1900000000))
+_pg_redir = _Page39([{"url": "https://login.example.invalid/authorize?redirect_uri=https%3A%2F%2F" + _HOST39 + "%2Fcallback"}])
+check("_signed_in_gate：Entra 網址的 redirect_uri 參數裡帶著 host（子字串吻合）不算已登入",
+      _arg._signed_in_gate(_pg_redir, _Ctx39(), _HOST39) is None)
 check("_signed_in_gate：還在別的網址或 /oauth2/ 流程中 → None",
       _arg._signed_in_gate(_pg_other, _Ctx39(), _HOST39) is None and _arg._signed_in_gate(_pg_oauth, _Ctx39(), _HOST39) is None)
 
@@ -4327,7 +4370,7 @@ _TGENV39 = {"M2K_TELEGRAM_BOT_TOKEN": "tok", "M2K_TELEGRAM_CHAT_ID": "chat"}
 
 
 def _run_main39(argv=(), env=None, attempt_ret=True, attempt_failure=None, tg_ok=True, fails=None, expiry=None,
-                gs=lambda h, g: 302, in_window=None, stop_on_loop_sleep=False):
+                gs=lambda h, g: 302, in_window=None, stop_on_loop_sleep=False, attempt_crash=None):
     for f in (_ef39m, _ef39m + ".fails"):
         if os.path.exists(f):
             os.remove(f)
@@ -4352,6 +4395,8 @@ def _run_main39(argv=(), env=None, attempt_ret=True, attempt_failure=None, tg_ok
 
     def _attempt(*a, **k):
         calls.append(k)
+        if attempt_crash:
+            raise attempt_crash
         if attempt_failure:
             _arg._last_failure = attempt_failure
         return attempt_ret
@@ -4375,6 +4420,8 @@ def _run_main39(argv=(), env=None, attempt_ret=True, attempt_failure=None, tg_ok
                 rc = f"exit:{e}"
             except _Stop37:
                 rc = "stopped"
+            except Exception as e:
+                rc = f"crash:{type(e).__name__}"
     finally:
         _arg.attempt, _arg.gate_status, _arg._tg_send, _arg.time.sleep, _arg._LEAD_S, _arg._in_window = sv
         for k in _ENV39:
@@ -4486,10 +4533,10 @@ class _Box39:
 class _LoginPage39(_Page39):
     def __init__(self, frames, filled):
         super().__init__(frames)
-        self.filled, self.waited, self.click_log = filled, [], []
+        self.filled, self.waited, self.click_log, self.events = filled, [], [], []
 
     def goto(self, *a, **k):
-        pass
+        self.events.append("goto")
 
     def wait_for_selector(self, sel, timeout=None):
         self.waited.append(sel)
@@ -4503,7 +4550,11 @@ class _LoginCtx39(_Ctx39):
     def __init__(self, page):
         self.page = page
 
+    def add_init_script(self, script):
+        self.page.events.append(("init", script))
+
     def new_page(self):
+        self.page.events.append("new_page")
         return self.page
 
     def close(self):
@@ -4571,6 +4622,12 @@ check("login_once（approval：有密碼、沒有 TOTP）：填帳號與密碼 �
       _res == ("_oauth2_proxy_0=G", 1900000000) and _err is None and _filled == ["a@example.test", "pw"] and _seen == ["42"]
       and _pg.click_log.count("#idSIButton9") == 2)
 _res, _err, _seen, _pg, _filled = _run_login39([{"number": "42"}, _DONE39], "")
+import re as _re39
+_ev39 = _pg.events
+check("login_once：開分頁、導頁之前先隱藏 WebAuthn（帳號有通行金鑰時，容器裡 Entra 才不會停在『臉部、指紋、PIN』頁）；"
+      "隱藏的是 PublicKeyCredential 且不會因頁面沒有它而丟例外",
+      _ev39[:3] == [("init", _arg._NO_WEBAUTHN_JS), "new_page", "goto"]
+      and _re39.fullmatch(r"try \{ delete window\.PublicKeyCredential; \} catch \(e\) \{\}", _arg._NO_WEBAUTHN_JS) is not None)
 check("login_once（無密碼）：只填帳號、完全不等也不填密碼欄位，數字出現後等核准",
       _res == ("_oauth2_proxy_0=G", 1900000000) and _err is None and _filled == ["a@example.test"] and _seen == ["42"]
       and 'input[name="passwd"]' not in _pg.waited and _pg.click_log.count("#idSIButton9") == 1)
@@ -4645,6 +4702,51 @@ check("main（totp）：沒設 M2K_RENEW_ACTIVE_HOURS → 不限制時段（維�
 _r = _run_main39(env={**_TGENV39, "M2K_RENEW_MODE": "approval", "M2K_RENEW_KEY": ""})
 check("main（approval）：仍然需要 M2K_RENEW_KEY（要解封存檔）", str(_r["rc"]).startswith("exit:") and "M2K_RENEW_KEY" in _r["rc"])
 
+# --- 審查後補的保護：先記一次失敗再登入、網路類失敗不計次、狀態記不住就不登入 ---
+_r = _run_main39(attempt_crash=ValueError("boom"))
+check("main：登入途中丟出沒預期的例外（模擬行程崩潰）→ 這一次已經先記成失敗，重啟後不會繞過暫停與冷卻",
+      _r["rc"] == "crash:ValueError" and _r["fails"][0] == 1 and _r["fails"][1] > 0)
+_r = _run_main39(attempt_crash=ValueError("boom"), fails=(2, time.time() - 13 * 3600))
+check("main：已經失敗兩次、第三次登入途中崩潰 → 也計入，重啟後就是暫停", _r["fails"][0] == 3)
+_t39 = time.time() - 13 * 3600
+_r = _run_main39(attempt_ret=False, attempt_failure=("login", "TimeoutError"), fails=(1, _t39))
+check("main：連不上 SSO／頁面逾時（login TimeoutError）→ 不計次，失敗紀錄還原成原本的（1 次、原本的時間）",
+      _r["fails"] == (1, _t39) and "m2k-auto-renew-fail-repeated" not in _r["out"])
+_r = _run_main39(attempt_ret=False, attempt_failure=("login", "TimeoutError"), stop_on_loop_sleep=True)
+check("main：網路類失敗後下一輪照一般檢查間隔（6 小時）再試，不必等 12 小時；其他失敗仍等 12 小時",
+      _r["sleeps"][-1] == 6 * 3600)
+_r = _run_main39(attempt_ret=False, attempt_failure=("mfa", "timeout"), stop_on_loop_sleep=True)
+check("main：mfa 失敗 → 等 12 小時", _r["sleeps"][-1] == 12 * 3600)
+_r = _run_main39(attempt_ret=False, attempt_failure=("login", "TimeoutError"), fails=(2, _t39))
+check("main：網路類失敗不會把已有的 2 次推到暫停", _r["fails"][0] == 2)
+_sv_wf39 = _arg._write_fails
+_arg._write_fails = lambda *a, **k: False
+_r = _run_main39(env=_TGENV39)
+_arg._write_fails = _sv_wf39
+check("main：失敗紀錄寫不進去 → 不登入（reason=state_unwritable）：記不住上限就等於沒有上限", _r["calls"] == [] and "reason=state_unwritable" in _r["out"] and _r["rc"] == 1)
+_r = _run_main39(["--dry-run"], env={**_TGENV39, "M2K_RENEW_MODE": "approval", "M2K_RENEW_ACTIVE_HOURS": "09:00-21:00"}, in_window=False)
+check("main --dry-run（approval）：就算不在允許時段也照常登入（你人在、要測）", len(_r["calls"]) == 1 and "reason=outside_active_hours" not in _r["out"])
+_r = _run_main39(env={**_TGENV39, "M2K_RENEW_MODE": "approval", "M2K_RENEW_ACTIVE_HOURS": "09:00-10:00"})
+check("main：檢查間隔（預設 6 小時）不小於允許時段的長度 → 啟動就結束（不然可能一直碰不到時段）",
+      str(_r["rc"]).startswith("exit:") and "M2K_RENEW_CHECK_INTERVAL_HOURS" in _r["rc"] and _r["calls"] == [])
+_r = _run_main39(env={**_TGENV39, "M2K_RENEW_MODE": "approval", "M2K_RENEW_ACTIVE_HOURS": "09:00-10:00", "M2K_RENEW_CHECK_INTERVAL_HOURS": "0.5"}, in_window=True)
+check("main：檢查間隔小於時段長度 → 正常啟動", len(_r["calls"]) == 1)
+_r = _run_main39(["--reset-failures"], fails=(3, time.time()))
+check("main --reset-failures：照舊回 0（寫得進去的情況）", _r["rc"] == 0)
+_sv_wf39 = _arg._write_fails
+_arg._write_fails = lambda *a, **k: False
+_r = _run_main39(["--reset-failures"], fails=(3, time.time()))
+_arg._write_fails = _sv_wf39
+check("main --reset-failures：寫不進去 → 回 1 並說沒有清除（不要假裝已經解除暫停）", _r["rc"] == 1 and "沒有清除" in _r["out"])
+
+# attempt()：函式庫丟出參數不是兩個字串的 RuntimeError 時不能崩，也不能把內容帶進日誌
+_seal39({"email": "a@example.test", "password": "p"})      # 前面為了測 no_password 把封存檔換成沒密碼的版本，這裡換回完整的
+for _exc39 in (RuntimeError(), RuntimeError("Event loop is closed https://x/?t=SECRET-TOKEN"), RuntimeError(1, 2)):
+    _ok, _log39, _sent = _run_attempt39(lambda *a, _e=_exc39, **k: (_ for _ in ()).throw(_e))
+    check(f"attempt：登入丟出 RuntimeError{_exc39.args!r:.40} → False，日誌與通知只有例外型別（stage=login reason=RuntimeError），沒有內容",
+          _ok is False and "reason=RuntimeError" in _log39 and "SECRET-TOKEN" not in _log39 and all("SECRET-TOKEN" not in m for m in _sent)
+          and _arg._last_failure == ("login", "RuntimeError"))
+
 # --- 封存工具：TOTP 金鑰可以留空（改用 Telegram 數字核准，不存金鑰） ---
 _sl39 = _load33("seal_renew_secret")
 
@@ -4681,5 +4783,102 @@ check("seal_renew_secret：密碼是空的 → 取消、不產生檔案", str(_r
 
 import shutil as _sh39; _sh39.rmtree(_sd39, ignore_errors=True)
 _arg._TG = None
+
+# 40) 半自動重拿腳本的 Orca 模式：預設把帳號（SMTP_USERNAME）填進登入頁並按下一步，填不進去也不影響後面流程
+_c40 = []
+_H40 = "mail.example.test"
+
+
+def _fake_orca40(*args, check=True):
+    _c40.append(args)
+    if args[:3] == ("tab", "profile", "create"):
+        return {"profile": {"id": "P1"}}
+    if args[:2] == ("tab", "create"):
+        return {"browserPageId": "PG1"}
+    if args[:2] == ("tab", "list"):
+        return {"tabs": [{"browserPageId": "PG1", "url": f"https://{_H40}/home"}]}
+    if args[:2] == ("cookie", "get"):
+        return {"cookies": [{"name": "_oauth2_proxy_0", "value": "A", "domain": _H40, "expires": 1900000000}]}
+    return {}
+
+
+_try40 = []
+_try_ret40 = [(True, "")]
+
+
+def _fake_try40(*args):
+    _try40.append(args)
+    return _try_ret40[0] if args[0] != "wait" else (True, "")
+
+
+_sv40 = (_rg._orca, _rg._orca_try, _rg.time.sleep)
+_rg._orca, _rg._orca_try, _rg.time.sleep = _fake_orca40, _fake_try40, (lambda s_: None)
+_out40 = {}
+try:
+    for _name40, _email40, _ret40 in (("ok", "me@example.test", (True, "")), ("noemail", "", (True, "")),
+                                       ("fillfail", "me@example.test", (False, "Element not found: input"))):
+        _try40.clear()
+        _try_ret40[0] = _ret40
+        _buf40 = _io.StringIO()
+        with _ctxlib.redirect_stdout(_buf40):
+            _got40 = _rg.acquire_orca(_H40, 30, _email40)
+        _out40[_name40] = (_got40, list(_try40), _buf40.getvalue())
+finally:
+    _rg._orca, _rg._orca_try, _rg.time.sleep = _sv40
+_g40, _t40, _o40 = _out40["ok"]
+_fill40 = ("fill", "--page", "PG1", "--selector", 'input[name="loginfmt"]', "--value", "me@example.test")
+_click40 = ("click", "--page", "PG1", "--selector", "#idSIButton9")
+check("acquire_orca：有帶帳號 → 依序等欄位、填入帳號、按下一步，印出『已把帳號填進登入頁』，然後照常等登入完成取通行證",
+      _g40 == ("_oauth2_proxy_0=A", 1900000000) and [c[0] for c in _t40] == ["wait", "fill", "click"]
+      and _fill40 in _t40 and _click40 in _t40 and "已把帳號填進登入頁" in _o40)
+_g40, _t40, _o40 = _out40["noemail"]
+check("acquire_orca：沒帶帳號 → 不去動欄位，並明說『沒有帳號可以自動填入』（不要默默什麼都不做讓人以為壞了）",
+      _g40 == ("_oauth2_proxy_0=A", 1900000000) and _t40 == [] and "沒有帳號可以自動填入" in _o40)
+_g40, _t40, _o40 = _out40["fillfail"]
+check("acquire_orca：填入失敗 → 印出原因並請使用者自己輸入、不按下一步，後面照常等登入完成",
+      _g40 == ("_oauth2_proxy_0=A", 1900000000) and [c[0] for c in _t40] == ["wait", "fill"]
+      and "Element not found" in _o40 and "自己輸入" in _o40 and "me@example.test" not in _o40)
+
+import subprocess as _sp40
+
+
+def _run_try40(stdout="", exc=None):
+    sv = _sp40.run
+    def _fake(*a, **k):
+        if exc:
+            raise exc
+        return SimpleNamespace(stdout=stdout, stderr="")
+    _sp40.run = _fake
+    try:
+        return _rg._orca_try("fill", "--page", "P", "--value", "SECRET-VALUE")
+    finally:
+        _sp40.run = sv
+
+
+check("_orca_try：ok:true → (True, '')", _run_try40('{"ok": true, "result": {}}') == (True, ""))
+check("_orca_try：ok:false → (False, Orca 回的錯誤訊息)，訊息超過 120 字會截斷",
+      _run_try40('{"ok": false, "error": {"message": "Element not found"}}') == (False, "Element not found")
+      and len(_run_try40('{"ok": false, "error": {"message": "' + "x" * 300 + '"}}')[1]) == 120)
+check("_orca_try：輸出不是 JSON、或指令逾時 → (False, 例外型別)，不帶任何內容",
+      _run_try40("not json")[1] == "JSONDecodeError" and _run_try40(exc=_sp40.TimeoutExpired("orca", 90)) == (False, "TimeoutExpired")
+      and "SECRET-VALUE" not in str(_run_try40("not json")))
+
+_rec40 = []
+_sv40m = (_rg.acquire_orca, _rg.gate_status, os.environ.get("SMTP_USERNAME"))
+_rg.acquire_orca = lambda host, timeout, email="": _rec40.append(email) or ("_oauth2_proxy_0=A", None)
+_rg.gate_status = lambda h, g: 202
+try:
+    os.environ["SMTP_USERNAME"] = "env@example.test"
+    with _ctxlib.redirect_stdout(_io.StringIO()):
+        _rg.main(["--browser", "orca", "--dry-run", "--host", _H40])
+        _rg.main(["--browser", "orca", "--dry-run", "--host", _H40, "--email", "arg@example.test"])
+finally:
+    _rg.acquire_orca, _rg.gate_status = _sv40m[0], _sv40m[1]
+    if _sv40m[2] is None:
+        os.environ.pop("SMTP_USERNAME", None)
+    else:
+        os.environ["SMTP_USERNAME"] = _sv40m[2]
+check("renew 腳本 main（orca 模式）：帳號預設取自環境變數 SMTP_USERNAME，--email 可覆寫，並傳給 acquire_orca",
+      _rec40 == ["env@example.test", "arg@example.test"])
 
 print("\n全部通過 ✅")

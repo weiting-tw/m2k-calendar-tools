@@ -13,7 +13,7 @@ Authenticator 輸入 Telegram 傳來的數字核准，NAS 上不存 TOTP 金鑰�
 兩個檔案都 chmod 600；這支腳本結束後，上面兩個檔案本身仍是本機上的明文/半明文機密，
 用完放進去之後請自行刪除或移到密碼管理器，不要留在這台電腦的一般資料夾裡。
 
-用法：scripts/seal_renew_secret.py --out /path/to/local/dir/renew
+用法：python3 scripts/seal_renew_secret.py --out /path/to/local/dir/renew（檔案沒有執行權限，要用 python3 呼叫）
 """
 import argparse
 import getpass

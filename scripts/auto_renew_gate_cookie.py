@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""無人值守重拿共用 SSO 閘門通行證：密碼＋TOTP 一次性驗證碼都自動帶，不需要人核准。
+"""無人值守重拿共用 SSO 閘門通行證。預設（totp 模式）密碼＋TOTP 一次性驗證碼都自動帶，不需要人核准；
+另有 approval／passwordless 兩種要人在手機核准數字的模式，見下面「三種模式」。
 
 **這是刻意的風險取捨，不是預設路徑**：密碼與 MFA 金鑰放在同一處，等於把帳號的第二因素繞過；
 只有在部署方（oauth2-proxy／Entra SSO）不支援 offline_access 或其他可自動化授權方式、確定要接受
@@ -20,33 +21,40 @@
 這樣真正會觸發自動化登入的頻率貼著通行證的 7 天效期，而不是不管有沒有必要固定排程硬重拿——
 後者等於白白增加短時間重複自動化登入的次數，而這正是 Entra ID Protection 判斷風險登入的訊號之一。
 
-三種模式（M2K_RENEW_MODE，預設 totp，既有部署不受影響）：
+三種模式（M2K_RENEW_MODE，預設 totp；totp 的登入流程沒變，但失敗保護是新的，見後面一段）：
   totp      封存檔裡有密碼＋TOTP 金鑰，全程無人值守（上面那段的取捨）。
   approval  封存檔只放帳號與密碼，不存 TOTP 金鑰：登入時 Entra 會顯示數字，這支程式把數字、哪個服務
             在要求登入、通行證何時到期用 Telegram 傳給你，你在手機 Authenticator 輸入數字核准。
             Telegram 只出站（Bot 發訊息給你），不接收任何指令。因為要有人在，會限制只在白天時段
             （M2K_RENEW_ACTIVE_HOURS）要求，登入前先傳預告（預告傳不出去就不登入），到期前
             M2K_RENEW_MARGIN_HOURS（approval 預設 48）就開始問。**限制**：bot token 與密碼放在同一個
-            容器，兩個一起外洩的人可以自己發起登入、再靠 bot 把數字傳給你，所以只核准「先收到預告、
-            而且在通行證快到期的時間點」的請求；沒收到預告就跳出的核准請求一律拒絕。
+            容器，兩個一起外洩的人可以自己發起登入，並用同一個 bot 傳出看起來正常的預告與數字；預告
+            不是身分證明。核准前請確認：這是通行證快到期的時間點、你剛好在等它；有疑慮就拒絕。
   passwordless  帳號啟用了 Authenticator 的手機登入（輸入 email 後直接出現數字，不問密碼）時用：
             流程與 approval 相同，但連密碼都不存——NAS 上只有帳號（M2K_RENEW_EMAIL，不是機密）與 Telegram
             token，沒有加密封存檔、也不需要 M2K_RENEW_KEY。登入頁若仍要求密碼就以 password_required 失敗
-            （帳號沒有啟用無密碼，重試沒有意義，會直接暫停）。
+            （帳號沒有啟用無密碼，重試沒有意義，會直接暫停）。**限制更明顯**：email 不是機密，所以只要
+            bot token 外洩，攻擊者就能自己發起無密碼登入；你核准的話，他拿到的是完整的 Entra 登入，不只是
+            閘門通行證。
 
-兩種模式共通的安全閥：連續失敗 3 次就暫停（次數存在 M2K_EXPIRY_FILE.fails，重啟不歸零；處理好後用
+三種模式共通的安全閥（對 totp 是新的行為，不是「沒變」）：登入前先把這一次記成一次失敗、成功才歸零，所以
+登入途中被砍或重啟也算數；連續失敗 3 次就暫停（次數存在 M2K_EXPIRY_FILE.fails，重啟不歸零；處理好後用
 `docker exec <容器> python3 scripts/auto_renew_gate_cookie.py --reset-failures` 解除）、失敗後至少隔
-12 小時才再試、偵測到密碼錯誤就立刻暫停。有設 Telegram 時，失敗、暫停、成功也會通知。
+12 小時才再試、偵測到密碼錯誤或仍被要求密碼就立刻暫停。**例外**：還沒走到送出帳密就失敗的（連不上 SSO、
+頁面載入逾時，login 階段的 TimeoutError／Error）不計次、也不用等 12 小時，下個檢查週期再試，所以網路中斷
+不會讓 totp 部署永久暫停。失敗紀錄寫不進去就不登入（reason=state_unwritable）、內容壞掉視為已暫停。
+有設 Telegram 時，失敗、暫停、成功也會通知。另外，日誌 m2k-auto-renew-ok 多了 login_s= 欄位。
 
 環境變數：
   M2K_MAIL_HOST                  webmail 主機名稱（必填）
   M2K_SECRET_FILE                seal_renew_secret.py 產生的 .enc 檔路徑（預設 /secret/renew.enc）
-  M2K_RENEW_KEY                  對應的 .key 檔內容（必填；只給這個容器，不进 /data）
+  M2K_RENEW_KEY                  對應的 .key 檔內容（totp／approval 必填；只給這個容器，不进 /data；passwordless 不需要）
   M2K_GATE_FILE                  要寫入的通行證路徑（預設 /data/gate-cookie）
   M2K_EXPIRY_FILE                記錄通行證到期時間的檔案（預設 /secret/renew-expiry；只有到期 epoch，
                                  不含機密，放在這個容器專屬的 volume，必須可寫）
   M2K_RENEW_MARGIN_HOURS         到期前多久開始換新的（預設 24；要大於檢查間隔，不然可能跨過這個窗口）
-  M2K_RENEW_CHECK_INTERVAL_HOURS 多久檢查一次（預設 6；檢查本身不涉及登入，可以設得比較頻繁）
+  M2K_RENEW_CHECK_INTERVAL_HOURS 多久檢查一次（預設 6；檢查本身不涉及登入，可以設得比較頻繁；有設時段限制時
+                                 必須小於時段長度，不然啟動就結束）
   M2K_RENEW_RUN_ONCE             設真值只跑一次就結束（手動測試、或改由外部排程器呼叫這個容器時用）
   M2K_RENEW_MODE                 totp（預設）、approval 或 passwordless，見上
   M2K_RENEW_EMAIL                passwordless 的登入帳號（只有這個模式用；其他模式的帳號在封存檔裡）
@@ -61,6 +69,7 @@ import base64
 import os
 import re
 import sys
+from urllib.parse import urlparse
 import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
@@ -136,7 +145,7 @@ def _heads_up_text(host, expiry):
 
 def _number_text(host, number, timeout):
     return (f"[{_SERVICE}] 請在手機 Authenticator 輸入數字：{number}\n服務：{host} 的 SSO 閘門\n"
-            f"要求時間：{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}\n{timeout:.0f} 秒內有效")
+            f"要求時間：{time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime())}\n請在 {timeout:.0f} 秒內輸入，逾時要重新發起")
 
 
 def _parse_window(text, tzname):
@@ -160,19 +169,50 @@ def _in_window(now, window):
 
 
 def _read_fails(path):
+    """(連續失敗次數, 最後一次失敗時間)。檔案不存在或是空的＝沒有紀錄；檔案在但讀不了、內容讀不懂＝視為已暫停——
+    寧可停下來讓人看，也不要把壞掉的狀態當成「沒失敗過」而繞過暫停（要解除用 --reset-failures）。"""
     try:
-        count, last = open(path, encoding="utf-8").read().split()
-        return int(count), float(last)
-    except (OSError, ValueError):
+        text = open(path, encoding="utf-8").read().strip()
+    except FileNotFoundError:
         return 0, 0.0
+    except OSError:
+        return _MAX_FAILURES, 0.0
+    if not text:
+        return 0, 0.0
+    try:
+        count, last = text.split()
+        return int(count), float(last)
+    except ValueError:
+        return _MAX_FAILURES, 0.0
 
 
 def _write_fails(path, count, last):
+    """原子寫入（先寫暫存檔再 os.replace，磁碟滿或寫到一半失敗時不會把原檔清空）。成功回 True。"""
+    tmp = path + ".tmp"
     try:
-        with open(path, "w", encoding="utf-8") as f:
+        with open(tmp, "w", encoding="utf-8") as f:
             f.write(f"{count} {last}")
+        os.replace(tmp, path)
+        return True
     except OSError as e:
         _log("m2k-auto-renew-warn", stage="fails_write", reason=type(e).__name__)
+        return False
+
+
+def _transient(stage, reason):
+    """還沒走到送出帳密就失敗：連不上 SSO 頁面、頁面載入逾時（Playwright 的 TimeoutError／Error）。
+    這類失敗重試不會讓帳號被鎖，也不是密碼或 MFA 的問題，所以不計入連續失敗、也不必等 12 小時，
+    下一個檢查週期再試（跟 1.26.0 的行為一致，網路中斷不會讓 totp 部署永久暫停）。其他一律計次。"""
+    return stage == "login" and reason in ("TimeoutError", "Error")
+
+
+def _err_parts(e):
+    """RuntimeError → (stage, reason)。我們自己丟的是兩個短識別字串；其他函式庫丟出來的 RuntimeError
+    （參數數量、內容不一定，內容可能帶著網址或頁面文字）一律只留例外型別，不把內容帶進日誌。"""
+    a = e.args
+    if len(a) == 2 and all(isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9_]{1,40}", x) for x in a):
+        return a
+    return "login", type(e).__name__
 
 
 def _skip_reason(now, fails, last, window):
@@ -257,9 +297,13 @@ def _wrong_password(page):
     return bool(el and el.is_visible())
 
 
-def _password_field_visible(page):
-    el = page.query_selector('input[name="passwd"]')
+def _visible(page, selector):
+    el = page.query_selector(selector)
     return bool(el and el.is_visible())
+
+
+def _password_field_visible(page):
+    return _visible(page, 'input[name="passwd"]')
 
 
 def _approval_number(page):
@@ -277,7 +321,9 @@ def _approval_number(page):
 
 def _signed_in_gate(page, ctx, host):
     """已經回到 host 本身（不在 /oauth2/ 流程中）且拿得到閘門 cookie → (cookie, 到期)；否則 None。"""
-    if host in page.url and "/oauth2/" not in page.url:
+    u = urlparse(page.url)
+    # 網址要真的是 host（Entra 登入網址的 redirect_uri 參數裡也含有 host，不能用子字串比對）
+    if u.hostname == host and not u.path.startswith("/oauth2/"):
         cookies = ctx.cookies()
         gate = pick_gate(cookies, host)
         if gate:
@@ -289,14 +335,18 @@ def _wait_approval(page, ctx, host, on_number, timeout, passwordless=False):
     """approval 模式：不切去驗證碼，等 Entra 顯示數字 → 交給 on_number（傳 Telegram）→ 等你在手機核准。
     不會去按『重送』，數字變了（Entra 重送）才再傳一次；沒核准就等到逾時為止。"""
     deadline = time.time() + timeout
-    seen = ""
+    seen, pw_seen = "", 0
     while time.time() < deadline:
         try:
             if _wrong_password(page):
                 raise RuntimeError("login", "wrong_password")
-            if passwordless and _password_field_visible(page):
-                raise RuntimeError("login", "password_required")     # 這個帳號沒有啟用無密碼登入
-            if _click_if_visible(page, "#idBtn_Back"):        # 「保持登入？」→ 否
+            if passwordless:
+                # 連續兩次都看到密碼欄才算（剛按下一步、換頁瞬間的畫面不算），這個帳號沒有啟用無密碼登入
+                pw_seen = pw_seen + 1 if _password_field_visible(page) else 0
+                if pw_seen >= 2:
+                    raise RuntimeError("login", "password_required")
+            # 只在確定是「保持登入？」畫面才按否；數字畫面上若也有 #idBtn_Back（返回），按了會跳回上一步
+            if _visible(page, "#KmsiDescription") and _click_if_visible(page, "#idBtn_Back"):
                 continue
             number = _approval_number(page)
             if number and number != seen:
@@ -314,6 +364,12 @@ def _wait_approval(page, ctx, host, on_number, timeout, passwordless=False):
     raise RuntimeError("mfa", "approval_timeout" if seen else "no_number_shown")
 
 
+# 帳號登記了通行金鑰（passkey）後，Entra 對「支援 WebAuthn 的瀏覽器」會把「臉部、指紋、PIN 或安全性金鑰」
+# 當預設頁，送出帳號後不給密碼欄；容器裡沒有金鑰裝置，那一頁會永遠停著（容器實測：停在 /bridge/fido）。
+# 讓頁面看不到 WebAuthn，Entra 就回到「Enter password」頁（容器實測：密碼欄 input[name=passwd] 出現）。
+_NO_WEBAUTHN_JS = "try { delete window.PublicKeyCredential; } catch (e) {}"
+
+
 def login_once(host, email, password, totp_secret, timeout=120, on_number=None, approval_timeout=180):
     """headless 走一次完整 SSO 登入。回 (gate cookie 字串, 到期 epoch 或 None)；
     任何一步卡住都丟 RuntimeError(stage, reason)（reason 是分類字串，不含頁面原文）。
@@ -325,6 +381,7 @@ def login_once(host, email, password, totp_secret, timeout=120, on_number=None, 
         browser = p.chromium.launch(headless=True)
         ctx = browser.new_context(viewport={"width": 1000, "height": 760})
         try:
+            ctx.add_init_script(_NO_WEBAUTHN_JS)            # 要在開分頁之前設好，之後開的每個頁面都會套用
             page = ctx.new_page()
             page.goto(f"https://{host}/cgi-bin/login", wait_until="domcontentloaded", timeout=timeout * 1000)
 
@@ -447,7 +504,7 @@ def attempt(host, secret_path, key, gate_path, dry_run=False, expiry_path=None,
                                   on_number=send_number if mode != "totp" else None,
                                   approval_timeout=approval_timeout)
     except RuntimeError as e:
-        _fail(e.args[0], e.args[1])
+        _fail(*_err_parts(e))
         return False
     except Exception as e:
         _fail("login", type(e).__name__)
@@ -539,9 +596,9 @@ def main(argv=None):
     _TG = (token, chat_id) if token and chat_id else None
 
     if a.reset_failures:
-        _write_fails(fails_path, 0, 0.0)
-        print("已清除連續失敗紀錄。", file=sys.stderr)
-        return 0
+        done = _write_fails(fails_path, 0, 0.0)
+        print("已清除連續失敗紀錄。" if done else "寫入失敗（原因見上一行日誌），沒有清除。", file=sys.stderr)
+        return 0 if done else 1
     if a.notify_test:
         if not _TG:
             sys.exit("需要 M2K_TELEGRAM_BOT_TOKEN 與 M2K_TELEGRAM_CHAT_ID。")
@@ -563,6 +620,8 @@ def main(argv=None):
         window = _parse_window(hours, os.environ.get("TZ", "") or "UTC") if hours else None
     except Exception:
         sys.exit("M2K_RENEW_ACTIVE_HOURS 格式不對（例如 09:00-21:00，不跨午夜），或 TZ 不是有效的時區名稱。")
+    if window and check_interval_h * 60 >= window[2] - window[1]:
+        sys.exit("M2K_RENEW_CHECK_INTERVAL_HOURS 要小於 M2K_RENEW_ACTIVE_HOURS 的長度，否則可能一直碰不到允許時段。")
     once = a.dry_run or os.environ.get("M2K_RENEW_RUN_ONCE", "").strip().lower() in _TRUE
     if not host or (mode != "passwordless" and not key_text):
         sys.exit("需要 M2K_MAIL_HOST 與 M2K_RENEW_KEY（passwordless 模式不需要金鑰）。")
@@ -585,6 +644,7 @@ def main(argv=None):
         fails, last = _read_fails(fails_path)
         known_expiry = _read_expiry(expiry_path)
         sleep_h = check_interval_h
+        transient = False
         if not a.dry_run and not _should_renew(host, gate_path, known_expiry, margin_h):
             # 離到期還遠、現有通行證也還認：什麼都不做，不產生任何登入
             _log("m2k-auto-renew-skip", reason="not_due")
@@ -599,23 +659,32 @@ def main(argv=None):
         else:
             if mode != "totp":
                 time.sleep(_LEAD_S)
-            _log("m2k-auto-renew-start")
-            _last_failure = ("", "")
-            ok = attempt(host, secret_path, key, gate_path, dry_run=a.dry_run,
-                         expiry_path=None if a.dry_run else expiry_path,
-                         mode=mode, approval_timeout=approval_timeout, email=email)
-            if not a.dry_run:
-                if ok:
-                    _write_fails(fails_path, 0, 0.0)
-                else:
-                    fails = _MAX_FAILURES if _last_failure[1] in _FATAL_REASONS else fails + 1
-                    _write_fails(fails_path, fails, time.time())
-                    if fails >= 3:
-                        _log("m2k-auto-renew-fail-repeated", count=str(fails))
-                    if fails >= _MAX_FAILURES:
-                        _notify(f"[{_SERVICE}] 已暫停自動重拿（連續失敗，或密碼錯誤）。通行證：{_remaining_text(known_expiry)}。"
-                                "處理好後在容器裡執行 --reset-failures 才會恢復。")
-            if not ok:
+            # 先把這一次記成一次失敗再登入，成功才歸零：登入途中行程被砍、容器重啟或丟出沒預期的例外時，
+            # 這一次仍然算數，不會因為重啟就繞過暫停與冷卻。記不下來就不登入（記不住上限＝沒有上限）
+            if not a.dry_run and not _write_fails(fails_path, fails + 1, time.time()):
+                _log("m2k-auto-renew-skip", reason="state_unwritable")
+                ok = False
+            else:
+                _log("m2k-auto-renew-start")
+                _last_failure = ("", "")
+                ok = attempt(host, secret_path, key, gate_path, dry_run=a.dry_run,
+                             expiry_path=None if a.dry_run else expiry_path,
+                             mode=mode, approval_timeout=approval_timeout, email=email)
+                if not a.dry_run:
+                    stage, why = _last_failure
+                    transient = not ok and _transient(stage, why)
+                    if ok:
+                        _write_fails(fails_path, 0, 0.0)
+                    elif transient:
+                        _write_fails(fails_path, fails, last)           # 沒走到送出帳密：還原，不計次
+                    else:
+                        fails = _MAX_FAILURES if why in _FATAL_REASONS else fails + 1
+                        _write_fails(fails_path, fails, time.time())
+                        if fails >= _MAX_FAILURES:
+                            _log("m2k-auto-renew-fail-repeated", count=str(fails))
+                            _notify(f"[{_SERVICE}] 已暫停自動重拿（連續失敗，或密碼錯誤）。通行證：{_remaining_text(known_expiry)}。"
+                                    "處理好後在容器裡執行 --reset-failures 才會恢復。")
+            if not ok and not transient:
                 sleep_h = max(sleep_h, _RETRY_GAP_S / 3600)
         if once:
             return 0 if ok else 1
