@@ -1467,14 +1467,17 @@ def load_directory_file(path):
 
 def match_contacts(contacts, query):
     """模糊比對名字：完整 local-part > 前綴（含底線分段）> 包含 > 顯示名包含。
-    回傳 [(score, email, rec)]，分數與出現次數高者在前。"""
-    q = query.strip().lower()
+    回傳 [(score, email, rec)]，分數與出現次數高者在前。
+    空白、'.'、'_'、'-' 視為同一種分隔（「Alvin Chen」要能對到 alvin_chen@）。"""
+    def norm(s):
+        return re.sub(r"[\s._\-]+", "_", s.strip().lower())
+    q = norm(query)
     if not q:
         return []
     res = []
     for email, rec in contacts.items():
-        local = email.split("@")[0]
-        name = (rec.get("name") or "").lower()
+        local = norm(email.split("@")[0])
+        name = norm(rec.get("name") or "")
         if local == q:
             score = 100
         elif local.startswith(q) or any(p.startswith(q) for p in local.split("_")):
