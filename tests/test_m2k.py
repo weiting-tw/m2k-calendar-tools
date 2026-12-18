@@ -455,6 +455,47 @@ check("render_detail 與會者回覆狀態", "未回覆" in det and "a@x.com" in
 check("render_detail 提醒", "開始前 15 分鐘" in det)
 check("render_detail id", "id: D1" in det)
 check("render_detail 全天標示", "（全天）" in m2kcal.render_detail(_fake(ad)))
+_abs_ics = det_ics.replace("TRIGGER:-PT15M", "TRIGGER;VALUE=DATE-TIME:20260710T013000Z")
+_abs_ics = _abs_ics.replace("END:VALARM", "END:VALARM\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:x\r\nTRIGGER:-PT5M\r\nEND:VALARM", 1)
+_abs_det = m2kcal.render_detail(_fake(_abs_ics))
+check("render_detail：絕對時間的提醒不會讓後面的提醒整批消失", "TRIGGER;VALUE=DATE-TIME" in _abs_ics
+      and "提醒: 2026-07-10 01:30" in _abs_det and "開始前 5 分鐘" in _abs_det)
+
+# parse_ics 只看主事件：例外場次的 VEVENT、EMAIL 提醒裡的 ATTENDEE、VTIMEZONE 的 DTSTART 都不算
+_multi = ("BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Asia/Taipei\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\n"
+          "END:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:M1\r\nSUMMARY:主事件\r\nDTSTART:20260710T020000Z\r\n"
+          "SEQUENCE:3\r\nATTENDEE:mailto:a@x.com\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nATTENDEE:mailto:alarm@x.com\r\n"
+          "TRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:M1\r\nRECURRENCE-ID:20260717T020000Z\r\n"
+          "SUMMARY:例外場次\r\nDTSTART:20260717T030000Z\r\nSEQUENCE:0\r\nATTENDEE:mailto:b@x.com\r\nEND:VEVENT\r\n"
+          "END:VCALENDAR\r\n")
+_mi = m2kcal.parse_ics(_multi)
+check("parse_ics：有例外場次時取主事件的 SEQUENCE／標題／與會者（寫入驗證靠 SEQUENCE，不能被例外場次蓋掉）",
+      _mi.get("SEQUENCE") == 3 and _mi.get("SUMMARY") == "主事件" and _mi["attendees"] == ["a@x.com"]
+      and _mi.get("start") == m2kcal.parse_ics("DTSTART:20260710T020000Z").get("start"))
+_mo = m2kcal.parse_ics(_multi.replace("BEGIN:VEVENT\r\nUID:M1\r\nSUMMARY:主事件", "BEGIN:VEVENT\r\nUID:M1\r\nRECURRENCE-ID:20260710T020000Z\r\nSUMMARY:主事件"))
+check("parse_ics：全是例外場次時退回第一個 VEVENT", _mo.get("SUMMARY") == "主事件")
+
+# find_event_by_uid：找不到才說找不到，也不重試；逾時講真正原因
+_fe_calls = []
+class _FeCal:
+    def __init__(self, err): self.err = err
+    def event_by_uid(self, uid):
+        _fe_calls.append(uid)
+        raise self.err
+_fe_delay, m2kcal.RETRY_BASE_DELAY = m2kcal.RETRY_BASE_DELAY, 0
+try:
+    from caldav.lib import error as _ce_fe
+    def _fe(err):
+        _fe_calls.clear()
+        try: m2kcal.find_event_by_uid(_FeCal(err), "U9")
+        except m2kcal.M2KError as e: return str(e)
+    _m_nf = _fe(_ce_fe.NotFoundError(reason="Not Found", status=404))
+    check("find_event_by_uid：真的不存在 → 找不到，只問一次（404 不重試）", "找不到" in _m_nf and len(_fe_calls) == 1)
+    _m_to = _fe(TimeoutError("read timed out"))
+    check("find_event_by_uid：逾時 → 講讀取失敗與原因，不說找不到；讀取照樣重試", "找不到" not in _m_to
+          and "timed out" in _m_to and len(_fe_calls) == m2kcal.RETRY_TRIES)
+finally:
+    m2kcal.RETRY_BASE_DELAY = _fe_delay
 
 # 17) parse_invitation_bytes：iMIP 邀請信解析
 from email.mime.multipart import MIMEMultipart
@@ -682,6 +723,16 @@ try:
     except m2kcal.M2KError as e: _msg2 = str(e)
     finally: m2kcal._feeds_get = _orig_feeds
     check("公用行事曆被 302 導去登入 → 同樣講是 SSO 閘門", "SSO" in _msg2 and "_oauth2_proxy" in _msg2)
+    import requests as _rq19
+
+    def _sched_timeout(c, e, st, et):
+        raise _rq19.ReadTimeout("read timed out")
+    m2kcal._sched_get = _sched_timeout
+    _err19 = None
+    try: m2kcal.fetch_schedule(_gate_cookie, "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
+    except Exception as e: _err19 = e
+    check("fetch_schedule 逾時 → M2KError（一次查好幾人時只算那一人查不到），訊息不含「過期」（不會被當成 session 失效重換）",
+          isinstance(_err19, m2kcal.M2KError) and "過期" not in str(_err19))
 finally:
     m2kcal._sched_get = _orig_get
 check("沒 Cookie 的提示不再說「只有 key 是必要」，改教複製整串並點名 _oauth2_proxy",
@@ -1080,6 +1131,10 @@ check("排程全天轉 UI：allday=true、start/end 是日期、end 為排他日
       _offj["allday"] is True and _offj["start"] == "2026-10-01" and _offj["end"] == "2026-10-02")
 check("排程全天：busy_periods 算整天忙",
       (dt.datetime(2026, 10, 1), dt.datetime(2026, 10, 2)) in m2kcal.busy_periods(_ad))
+_oncall = m2kcal.schedule_events_json([{"start": dt.datetime(2026, 10, 1), "end": dt.datetime(2026, 10, 2),
+                                         "allday": False, "summary": "值班", "status": "自建", "busy": True}], "x@example.com")
+check("排程轉 UI：00:00–隔天 00:00 的定時事件不被當成全天（看 parse_schedule 的 allday，不猜）",
+      _oncall[0]["allday"] is False and _oncall[0]["start"] == "2026-10-01 00:00")
 _decl = m2kcal.parse_schedule({"rspCode": 0, "instances": [
     {**_allday_inst, "attendee": [{"attendee": "mailto:peer@example.com", "attendee_reply_status": 2}]}]},
     "peer@example.com")
