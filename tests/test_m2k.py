@@ -4962,7 +4962,7 @@ def _run_attempt41(login_fn, secret_path=None, **kw):
     return ok, buf.getvalue(), sent
 
 
-_seal41({**_pkdict41, "password": "must-not-be-used", "totp_secret": "JBSWY3DPEHPK3PXP"})
+_seal41({**_pkdict41, "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"})
 _ok, _log41, _sent41 = _run_attempt41(_login_pk41)
 check("attempt（passkey）：帶封存的金鑰登入；密碼與 TOTP 金鑰（就算封存檔裡有）都不交給登入；不傳數字、不傳預告",
       _ok is True and _cap41["email"] == "pk@example.test" and _cap41["pw"] == "" and _cap41["totp"] is None
