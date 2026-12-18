@@ -329,6 +329,14 @@ m3 = m2kcal.match_contacts(book_c, "wang")
 check("match 底線分段前綴", any(e == "derek_wang@example.com" for _, e, _ in m3))
 check("match 查無回空", m2kcal.match_contacts(book_c, "nobody") == [])
 check("match 空字串回空", m2kcal.match_contacts(book_c, " ") == [])
+sep_c = {
+    "team-alias@example.com": {"name": "Foo Bar (範例)", "count": 1, "last": "2026-08-18"},
+    "foo_bar@example.com": {"name": "", "count": 0, "last": ""},
+}
+for q in ("Foo Bar", "foo.bar", "foo-bar", "FOO_BAR"):
+    ms = m2kcal.match_contacts(sep_c, q)
+    check(f"match 分隔符等價「{q}」→ foo_bar@ 排第一",
+          ms and ms[0][1] == "foo_bar@example.com" and ms[0][0] == 100)
 
 # 10) load_directory_file：CSV 與 vCard 匯出檔解析
 import tempfile
