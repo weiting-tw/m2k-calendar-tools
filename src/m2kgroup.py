@@ -47,7 +47,6 @@ def _requests():
     return requests
 
 BASE = os.environ.get("M2K_BASE", "https://mail.gss.com.tw")
-EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 
 def session():

@@ -790,6 +790,21 @@ def _cache_put(cache: dict, key, value) -> None:
                 del cache[k]
         cache[key] = (now, value)
 
+
+def _cached(cache: dict, key, load):
+    """依使用者快取 _CONTACTS_TTL：命中且沒過期就回快取，否則 load() 後存起來。load 丟例外就不存。"""
+    hit = cache.get(key)
+    if hit and time.time() - hit[0] < _CONTACTS_TTL:
+        return hit[1]
+    value = load()
+    _cache_put(cache, key, value)
+    return value
+
+
+def _contacts(auth) -> dict:
+    """行事曆歷史裡出現過的人（依使用者快取）。"""
+    return _cached(_CONTACTS_CACHE, auth[1], lambda: m2kcal.collect_contacts(_cal(auth)))
+
 # 信件往來聯絡人池：一次抓最近信件的 header 建池、依使用者快取
 #（Mail2000 IMAP SEARCH 無索引，不能按查詢即時搜，見 imap_recent_contacts）
 _MAIL_CACHE: dict[str, tuple[float, dict]] = {}
@@ -798,15 +813,12 @@ _MAIL_CACHE: dict[str, tuple[float, dict]] = {}
 def _mail_contacts(auth) -> dict:
     """用使用者自己的憑證抓自己信箱的最近聯絡人池。
     共用部署天生每人隔離、零設定；失敗（IMAP 關閉等）回空 dict。"""
-    hit = _MAIL_CACHE.get(auth[1])
-    if hit and time.time() - hit[0] < _CONTACTS_TTL:
-        return hit[1]
-    try:
-        found = m2kcal.imap_recent_contacts(auth[1], auth[2])
-    except Exception:
-        found = {}
-    _cache_put(_MAIL_CACHE, auth[1], found)
-    return found
+    def load():
+        try:
+            return m2kcal.imap_recent_contacts(auth[1], auth[2])
+        except Exception:
+            return {}
+    return _cached(_MAIL_CACHE, auth[1], load)
 
 # （選配）靜態公司通訊錄檔：M2K_DIRECTORY_FILE 指向 webmail 匯出的
 # CSV/vCard。共用部署免 cookie 即可全公司搜尋；人員異動時重新匯出覆蓋即可。
@@ -839,13 +851,7 @@ def find_person(names: list[str], ctx: Context = None) -> str:
     names 可一次查多個名字。"""
     try:
         auth = _auth(ctx) or m2kcal.creds()
-        key = auth[1]
-        hit = _CONTACTS_CACHE.get(key)
-        if hit and time.time() - hit[0] < _CONTACTS_TTL:
-            contacts = hit[1]
-        else:
-            contacts = m2kcal.collect_contacts(_cal(auth))
-            _cache_put(_CONTACTS_CACHE, key, contacts)
+        contacts = _contacts(auth)
     except m2kcal.M2KError as err:
         return f"錯誤：{err}"
     dircon = _directory_contacts()
@@ -976,13 +982,7 @@ def _vet_note(auth, attendees, gate="") -> tuple[list[str], list[str]]:
 
 def _dir_groups(auth):
     """公司通訊錄部門群組（CardDAV，app-password），依使用者快取。"""
-    key = auth[1]
-    hit = _DIRGROUPS_CACHE.get(key)
-    if hit and time.time() - hit[0] < _CONTACTS_TTL:
-        return hit[1]
-    groups = m2kcal.list_directory_groups(auth)
-    _cache_put(_DIRGROUPS_CACHE, key, groups)
-    return groups
+    return _cached(_DIRGROUPS_CACHE, auth[1], lambda: m2kcal.list_directory_groups(auth))
 
 
 def find_group(name: str, recursive: bool = True, ctx: Context = None) -> str:
@@ -1071,13 +1071,7 @@ def find_group(name: str, recursive: bool = True, ctx: Context = None) -> str:
 
     # 2) 退回：你參與過的定期會議湊名單
     try:
-        key = auth[1]
-        hit = _GROUPS_CACHE.get(key)
-        if hit and time.time() - hit[0] < _CONTACTS_TTL:
-            groups = hit[1]
-        else:
-            groups = m2kcal.collect_meeting_groups(_cal(auth))
-            _cache_put(_GROUPS_CACHE, key, groups)
+        groups = _cached(_GROUPS_CACHE, auth[1], lambda: m2kcal.collect_meeting_groups(_cal(auth)))
     except m2kcal.M2KError as err:
         return f"錯誤：{err}"
     # 通訊錄查詢若是「出錯」而非「查無」，把原因附上供除錯（權限/未設定/網路）
@@ -1105,13 +1099,7 @@ def _resolve_person(auth, name):
     name = (name or "").strip()
     if "@" in name:
         return name.lower(), None
-    key = auth[1]
-    hit = _CONTACTS_CACHE.get(key)
-    if hit and time.time() - hit[0] < _CONTACTS_TTL:
-        contacts = hit[1]
-    else:
-        contacts = m2kcal.collect_contacts(_cal(auth))
-        _cache_put(_CONTACTS_CACHE, key, contacts)
+    contacts = _contacts(auth)
     merged = {}
     for src in (_directory_contacts(), contacts, _mail_contacts(auth)):
         for _s, email, rec in m2kcal.match_contacts(src, name):
@@ -1238,6 +1226,17 @@ def search_events(keyword: str, start: str = "", end: str = "",
             + m2kcal.render_grouped(hits))
 
 
+def _slot_lines(slots, day_prefix, slot_prefix):
+    """空檔 [(開始, 結束)] → 依日期分組的輸出行（日期標題一行、每段空檔一行）。"""
+    lines, cur = [], None
+    for a, b in slots:
+        if a.date() != cur:
+            cur = a.date()
+            lines.append(f"{day_prefix}📅 {cur.isoformat()} (週{m2kcal._WK[cur.weekday()]})")
+        lines.append(f"{slot_prefix}{a:%H:%M}–{b:%H:%M}（{int((b - a).total_seconds() // 60)} 分鐘）")
+    return lines
+
+
 def find_free_slots(duration_minutes: int = 60, start: str = "", days: int = 7,
                     day_start: str = "09:00", day_end: str = "18:00",
                     include_weekends: bool = False,
@@ -1270,7 +1269,7 @@ def find_free_slots(duration_minutes: int = 60, start: str = "", days: int = 7,
 
     me = (auth[1] or "").lower()
     show = lambda em: "你" if em == me else em          # noqa: E731
-    wk = "一二三四五六日"
+    wk = m2kcal._WK
     notes = []
     if attendees and not cookie:
         # 沒 cookie 只讀得到「對方分享給你的」，得講清楚為什麼名單不齊
@@ -1287,13 +1286,7 @@ def find_free_slots(duration_minutes: int = 60, start: str = "", days: int = 7,
         who = f"（含 {len(attendees)} 位與會者）" if attendees else ""
         out = [f"{s:%Y-%m-%d} 起 {days} 天{who}，工作時段 {day_start}–{day_end}，"
                f"≥ {duration_minutes} 分鐘的空檔："] + notes
-        cur = None
-        for a, b in allfree:
-            if a.date() != cur:
-                cur = a.date()
-                out.append(f"\n📅 {cur.isoformat()} (週{wk[cur.weekday()]})")
-            out.append(f"   {a:%H:%M}–{b:%H:%M}（{int((b - a).total_seconds() // 60)} 分鐘）")
-        return "\n".join(out)
+        return "\n".join(out + _slot_lines(allfree, "\n", "   "))
 
     head = [f"{s:%Y-%m-%d} 起 {days} 天內（{day_start}–{day_end}）"
             f"找不到全員都有空的 ≥ {duration_minutes} 分鐘空檔。"] + notes
@@ -1378,7 +1371,6 @@ def find_room_slots(rooms: list[str] | None = None, duration_minutes: int = 60,
     got, dropped = _others_schedule(cookie, [c["id"] for c in hits], s, e, ctx,
                                     fetch=m2kcal.fetch_public)
     name_of = {c["id"].lower(): c["name"] for c in hits}
-    wk = "一二三四五六日"
     out = [f"{s:%Y-%m-%d} 起 {days} 天，工作時段 {day_start}–{day_end}，"
            f"≥ {duration_minutes} 分鐘的空檔（只看預約，不含任何人的行程）："]
     for cid, res in got.items():
@@ -1393,12 +1385,7 @@ def find_room_slots(rooms: list[str] | None = None, duration_minutes: int = 60,
             include_weekends=include_weekends)["slots"] if not busy_by]
         if not free:
             out.append(f"   （此期間沒有 ≥ {duration_minutes} 分鐘的空檔）")
-        cur = None
-        for a, b in sorted(free):
-            if a.date() != cur:
-                cur = a.date()
-                out.append(f"   📅 {cur.isoformat()} (週{wk[cur.weekday()]})")
-            out.append(f"      {a:%H:%M}–{b:%H:%M}（{int((b - a).total_seconds() // 60)} 分鐘）")
+        out += _slot_lines(sorted(free), "   ", "      ")
     if missing:
         out.append(f"\n⚠ 找不到名稱含「{'、'.join(missing)}」的公用行事曆（rooms 省略可列出全部名稱）")
     if dropped:

@@ -142,8 +142,7 @@ def live_busy_source(auth, *, cookie="", refresh_cookie=None, calendar=None):
                 cal = m2kcal.pick_calendar(principal, calendar) if calendar \
                     else m2kcal.pick_calendar(principal)
                 fb = cal.freebusy_request(start, end)
-                busy_by[me] = m2kcal.parse_freebusy(
-                    fb.data if isinstance(getattr(fb, "data", None), str) else str(fb.data))
+                busy_by[me] = m2kcal.parse_freebusy(str(fb.data))
             except Exception:
                 unavailable[me] = LOOKUP_FAILED
 
