@@ -26,10 +26,7 @@ import secret_seal  # noqa: E402
 from totp import totp as _totp_once  # noqa: E402
 
 
-def _write_private(path: str, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
+_write_private = secret_seal.write_private
 
 
 def main(argv=None):

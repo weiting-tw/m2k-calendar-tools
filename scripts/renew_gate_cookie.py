@@ -40,14 +40,9 @@ import tempfile
 import time
 from urllib.parse import urlparse
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
-
-import os as _os, sys as _sys
-_sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))   # 讓 import gate_cookie_lib 不受呼叫方式影響
-from gate_cookie_lib import gate_expiry, gate_status, host_matches, pick_gate  # noqa: F401,E402
-
-UA = "Mozilla/5.0 (m2k-calendar)"
-REMOTE_PATH = "/data/gate-cookie"
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))   # 讓 import gate_cookie_lib 不受呼叫方式影響
+# host_matches 只為了讓測試從這個模組取用
+from gate_cookie_lib import REMOTE_PATH, UA, gate_expiry, gate_status, host_matches, pick_gate  # noqa: F401,E402
 
 
 def _visible(page, selector):

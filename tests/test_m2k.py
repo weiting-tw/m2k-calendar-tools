@@ -4496,6 +4496,13 @@ _r = _run_main39(attempt_ret=False, stop_on_loop_sleep=True)
 check("main：失敗後下一輪至少隔 12 小時（比一般檢查間隔 6 小時長）", _r["rc"] == "stopped" and _r["sleeps"][-1] == 12 * 3600)
 _r = _run_main39(attempt_ret=True, stop_on_loop_sleep=True)
 check("main：成功後照一般檢查間隔睡（6 小時）", _r["rc"] == "stopped" and _r["sleeps"][-1] == 6 * 3600)
+_r = _run_main39(env={**_TGENV39, "M2K_RENEW_MODE": "approval", "M2K_RENEW_ACTIVE_HOURS": "09:00-17:00"},
+                in_window=False, stop_on_loop_sleep=True)
+check("main：不在時段只是略過，下一輪照一般檢查間隔（6 小時）",
+      _r["rc"] == "stopped" and _r["calls"] == [] and _r["sleeps"][-1] == 6 * 3600)
+_r = _run_main39(fails=(1, time.time()), stop_on_loop_sleep=True)
+check("main：冷卻中（retry_wait）只是略過，下一輪照一般檢查間隔，冷卻由失敗時間把關",
+      _r["rc"] == "stopped" and _r["calls"] == [] and "reason=retry_wait" in _r["out"] and _r["sleeps"][-1] == 6 * 3600)
 
 _exp39 = time.time() + 30 * 3600
 _r = _run_main39(expiry=_exp39, gs=lambda h, g: 202)
@@ -5224,6 +5231,10 @@ os.chmod(_pw41, 0o644)
 _rp41._write_private(_pw41, b"new-secret")
 check("register：目標檔已存在且權限寬鬆（644）時，寫入後仍是 600、內容是新的（os.open 的 mode 對既有檔不生效）",
       oct(os.stat(_pw41).st_mode & 0o777) == "0o600" and open(_pw41, "rb").read() == b"new-secret")
+os.chmod(_pw41, 0o644)
+_sl39._write_private(_pw41, b"sealed")
+check("seal_renew_secret：同一個寫入函式，既有的 644 檔寫入後也是 600（之前只有 register 有收權限）",
+      oct(os.stat(_pw41).st_mode & 0o777) == "0o600" and open(_pw41, "rb").read() == b"sealed")
 _ex41 = os.path.join(_sd39, "reg-exists")
 open(_ex41 + ".enc", "wb").write(b"KEEP")
 _rc, _txt, _rctx = _run_reg41([_pk41], _ex41, _done41)

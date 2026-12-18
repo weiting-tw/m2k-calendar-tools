@@ -6,6 +6,7 @@
 金鑰外洩的影響範圍要跟著切開，共用金鑰等於把兩種風險綁在一起。"""
 import base64
 import json
+import os
 import secrets
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -37,3 +38,11 @@ def key_to_text(key: bytes) -> str:
 
 def key_from_text(text: str) -> bytes:
     return base64.urlsafe_b64decode(text.strip())
+
+
+def write_private(path: str, data: bytes) -> None:
+    """寫入只有自己能讀的檔案（600）。檔案已存在時 os.open 的 mode 不會生效，所以先 fchmod 再寫內容。"""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)

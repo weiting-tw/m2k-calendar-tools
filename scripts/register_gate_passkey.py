@@ -34,11 +34,7 @@ from gate_cookie_lib import VIRTUAL_AUTHENTICATOR  # noqa: E402
 START_URL = "https://mysignins.microsoft.com/security-info"
 
 
-def _write_private(path: str, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    os.fchmod(fd, 0o600)          # 檔案已存在時 os.open 的 mode 不會生效；先收權限再寫內容
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
+_write_private = secret_seal.write_private
 
 
 def pick_credential(credentials):

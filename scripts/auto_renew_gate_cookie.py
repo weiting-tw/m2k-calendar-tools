@@ -74,7 +74,6 @@
   M2K_RENEW_APPROVAL_TIMEOUT_SECONDS  approval：等你核准的秒數（預設 180；Entra 自己的核准時限
                                  我們沒實測過，請看第一次實機的結果調整）
 """
-import base64
 import os
 import re
 import sys
@@ -89,7 +88,6 @@ from atomic_file import atomic_write_backup, cleanup_backup, restore_backup  # n
 from gate_cookie_lib import VIRTUAL_AUTHENTICATOR, gate_expiry, gate_status, pick_gate  # noqa: E402
 from totp import totp as totp_code      # noqa: E402
 
-UA = "Mozilla/5.0 (m2k-calendar)"
 _TRUE = ("1", "true", "yes", "on")
 # cookie 沒帶到期時間（session cookie）時的保守估計：閘門的通行證固定約 7 天。
 # 估錯了也不怕：每次檢查都會再問閘門認不認，不認就照樣重拿。
@@ -424,6 +422,7 @@ def login_once(host, email, password, totp_secret, timeout=120, on_number=None, 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         ctx = browser.new_context(viewport={"width": 1000, "height": 760})
+        cdp = auth = None              # 設定虛擬 authenticator 前就失敗時，收尾不要再多一行誤導的 NameError
         try:
             if not passkey:
                 ctx.add_init_script(_NO_WEBAUTHN_JS)        # 要在開分頁之前設好，之後開的每個頁面都會套用
@@ -503,7 +502,7 @@ def login_once(host, email, password, totp_secret, timeout=120, on_number=None, 
                     raise RuntimeError("mfa", type(e).__name__) from e
             raise RuntimeError("mfa", "timeout")
         finally:
-            if passkey and on_passkey:
+            if passkey and on_passkey and auth:
                 try:
                     creds = cdp.send("WebAuthn.getCredentials", {"authenticatorId": auth})["credentials"]
                     now = next((c for c in creds if c.get("credentialId") == passkey.get("credentialId")), None)
@@ -661,7 +660,7 @@ def _attempt(host, secret_path, key, gate_path, dry_run=False, expiry_path=None,
         return False
     if dry_run:
         _log("m2k-auto-renew-ok", dry_run="1", login_s=waited,
-             expiry=time.strftime("%Y-%m-%d %H:%M", time.localtime(expiry)) if expiry else "")
+             expiry=time.strftime("%Y-%m-%d %H:%M", time.localtime(expiry)))
         _notify(f"[{_SERVICE}] dry-run 通過（沒有寫入通行證）。通行證效期：{_remaining_text(expiry)}")
         return True
 
@@ -670,7 +669,12 @@ def _attempt(host, secret_path, key, gate_path, dry_run=False, expiry_path=None,
     except OSError as e:
         _fail("write", type(e).__name__)
         return False
-    written = open(gate_path, encoding="utf-8").read().strip()
+    try:
+        written = open(gate_path, encoding="utf-8").read().strip()
+    except OSError as e:
+        restored = restore_backup(gate_path)
+        _fail("write_verify", type(e).__name__, restored=str(restored))
+        return False
     st2 = _gate_status(host, written)
     if st2 is None and written == gate.strip():
         st2 = 202          # 網路剛好不通：登入後的驗證已經過了，這裡只剩「有沒有寫壞」，核對內容就夠
@@ -682,7 +686,7 @@ def _attempt(host, secret_path, key, gate_path, dry_run=False, expiry_path=None,
     if expiry_path:
         _write_expiry(expiry_path, expiry)
     _log("m2k-auto-renew-ok", login_s=waited,
-         expiry=time.strftime("%Y-%m-%d %H:%M", time.localtime(expiry)) if expiry else "")
+         expiry=time.strftime("%Y-%m-%d %H:%M", time.localtime(expiry)))
     _notify(f"[{_SERVICE}] 通行證已更新：{_remaining_text(expiry)}")
     return True
 
