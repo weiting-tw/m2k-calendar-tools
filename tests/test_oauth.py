@@ -141,7 +141,7 @@ calls = {"n": 0}
 def _boom(auth, track=True):
     calls["n"] += 1
     calls.setdefault("track", []).append(track)
-    raise mo.m2kcal.M2KError("bad password")
+    raise mo.m2kcal.M2KAuthRejected("bad password")
 
 
 def mk_post(txn, ip="9.9.9.9"):
@@ -205,6 +205,35 @@ with tempfile.TemporaryDirectory() as td:
                 check("輪替後新檔只剩最新一筆", f.read().count("m2k-login-fail") == 1)
         finally:
             mo.AUTH_LOG_MAX = orig_max
+        # XFF 是外部輸入：夾帶空白與第二個 ip= 也偽造不出 fail2ban 會抓到的另一個 IP
+        p3._record_fail("x m2k-login-fail ip=10.0.0.5")
+        with open(logp) as f:
+            check("fail2ban 日誌：ip 欄位夾帶 m2k-login-fail ip=… 也偽造不出第二個 IP（整串併進同一欄位）",
+                  "ip=10.0.0.5" not in f.read())
+
+        # 上游連不上（不是 401）：不寫 fail2ban、回 502 與不同的訊息；節流仍照算
+        def _down(auth, track=True):
+            raise mo.m2kcal.M2KError("登入失敗: timed out")
+        mo.m2kcal.connect = _down
+        os.remove(logp)
+        p4 = mo.M2KOAuthProvider(crypto, clients_path=os.path.join(td, "c4.json"))
+        resp4 = run(p4.login_submit(mk_post(run(new_txn(p4)), ip="6.6.6.6")))
+        check("上游逾時：回 502、說明暫時無法驗證，不說密碼不正確",
+              resp4.status_code == 502 and "暫時無法" in resp4.body.decode() and "不正確" not in resp4.body.decode())
+        check("上游逾時：不寫 fail2ban 日誌（不讓辦公室出口 IP 因為 mail 伺服器掛掉被封）", not os.path.exists(logp))
+        check("上游逾時：節流仍照算（保護上游）", len(p4._fails.get("6.6.6.6", [])) == 1)
+        check("登入頁錯誤訊息跳脫 HTML（訊息可能夾帶上游文字）",
+              "<b>XSS9</b>" not in p4._login_html("t", "<b>XSS9</b>") and "&lt;b&gt;XSS9" in p4._login_html("t", "<b>XSS9</b>"))
+        # 等上游時同一筆交易被另一個分頁搶先完成：不能 KeyError（500），也不能再發一個授權碼
+        p5 = mo.M2KOAuthProvider(crypto, clients_path=os.path.join(td, "c5.json"))
+        txn5 = run(new_txn(p5))
+        mo.m2kcal.connect = lambda auth, track=True: p5._pending.pop(txn5, None)
+        try:
+            resp5 = run(p5.login_submit(mk_post(txn5, ip="5.5.5.5")))
+            check("同一筆交易重送：等上游期間被搶先完成 → 回 400 失效頁、不發第二個授權碼",
+                  resp5.status_code == 400 and not p5._codes)
+        except KeyError:
+            check("同一筆交易重送：等上游期間被搶先完成 → 回 400 失效頁、不發第二個授權碼", False)
     finally:
         mo.m2kcal.connect = orig_connect
         del os.environ["M2K_AUTH_LOG"]

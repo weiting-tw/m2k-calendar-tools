@@ -368,12 +368,13 @@ def connect(auth=None, track=True):
     try:
         principal = client.principal()
     except Exception as e:
+        rejected = _credential_rejected(e, url)    # 只有上游回 401 才算；403／逾時／連線錯誤不算
         if track:
-            if _credential_rejected(e, url):   # 只有上游回 401 才算；403／逾時／連線錯誤不算
+            if rejected:
                 record_auth_failure(user, pwd, via="caldav")
             else:
                 release_probe(user, pwd)
-        raise M2KError(f"登入失敗，請確認帳號密碼與 CalDAV 是否啟用: {e}")
+        raise (M2KAuthRejected if rejected else M2KError)(f"登入失敗，請確認帳號密碼與 CalDAV 是否啟用: {e}")
     if track:
         record_auth_ok(user, pwd)
     return principal

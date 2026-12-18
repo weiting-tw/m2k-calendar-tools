@@ -45,6 +45,9 @@ jobs:
       - name: 行事曆離線單元測試
         run: python tests/test_m2k.py
 
+      - name: OAuth bridge 離線單元測試
+        run: python tests/test_oauth.py
+
       - name: MCP 煙霧測試（實際啟動 server；上游導到本機，免網路與帳密）
         # image 會裝 requirements 範圍內當下最新的 mcp，這裡擋住不相容的新版上 :latest
         run: python tests/smoke_mcp.py

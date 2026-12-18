@@ -159,7 +159,8 @@ async def test_oauth(base, key_b64):
         assert "/login?txn=" in loc, loc
         print("oauth authorize -> redirect", loc[:30], "…")
 
-        # 2) 登入頁可開（含安全標頭）；假憑證被 CalDAV 驗證擋下；連錯 5 次作廢交易
+        # 2) 登入頁可開（含安全標頭）；上游連不上（導到關閉的本機埠）→ 502「暫時無法驗證」，
+        #    不說密碼錯、不寫 fail2ban，但嘗試次數照算：連 5 次作廢交易
         login = await c.get(base + loc if loc.startswith("/") else loc)
         assert login.status_code == 200 and "應用程式專用密碼" in login.text
         assert login.headers.get("x-frame-options") == "DENY", login.headers
@@ -169,12 +170,13 @@ async def test_oauth(base, key_b64):
             # user 不帶 @ → 伺服器自動補預設網域後才驗證
             bad = await c.post(f"{base}/login",
                                data={"txn": txn, "user": "fakeuser", "password": "wrong"})
-            expect = 401 if i < 4 else 429
+            expect = 502 if i < 4 else 429
             assert bad.status_code == expect, (i, bad.status_code)
+            assert i == 4 or "暫時無法" in bad.text, bad.text[-300:]
         assert "嘗試次數過多" in bad.text
         gone = await c.get(f"{base}/login?txn={txn}")
         assert gone.status_code == 400, gone.status_code
-        print("oauth login fake-cred -> 401×4、第5次 429 作廢交易")
+        print("oauth login upstream-down -> 502×4、第5次 429 作廢交易")
 
         # 3) 無 token 打 MCP endpoint → HTTP 401（OAuth 模式由 middleware 擋）
         r2 = await c.post(f"{base}/mcp", json={})

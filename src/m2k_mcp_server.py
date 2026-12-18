@@ -1260,7 +1260,7 @@ def find_free_slots(duration_minutes: int = 60, start: str = "", days: int = 7,
             [auth[1], *(attendees or [])], s, e,
             busy_source=m2kfree.live_busy_source(
                 auth, cookie=cookie,
-                refresh_cookie=(lambda: _cookie(ctx, force=True)) if ctx is not None else None),
+                refresh_cookie=(lambda: _cookie_refresh(ctx)) if ctx is not None else None),
             duration_min=duration_minutes, day_start=day_start, day_end=day_end,
             include_weekends=include_weekends)
     except m2kcal.M2KError as err:

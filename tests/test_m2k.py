@@ -2858,6 +2858,19 @@ if importlib.util.find_spec("caldav") is not None:
         m2kcal._caldav = _saved_caldav2
     check("connect(track=False)：401 不計入失效保護、不寫稽核日誌",
           m2kcal.cred_blocked("typed@example.com", "pw") == "" and _errbuf.getvalue() == "")
+    def _connect_err(outcome):
+        m2kcal._caldav = lambda: _types.SimpleNamespace(DAVClient=_FakeDAV)
+        _FakeDAV.outcome = outcome
+        try:
+            m2kcal.connect(("http://x/", "kind@example.com", "pw"), track=False)
+        except m2kcal.M2KError as e:
+            return e
+        finally:
+            m2kcal._caldav = _saved_caldav2
+    check("connect：上游 401 丟 M2KAuthRejected（OAuth 登入頁據此才寫 fail2ban），逾時／403 仍是一般 M2KError",
+          isinstance(_connect_err(_ce.AuthorizationError(reason="Unauthorized", status=401)), m2kcal.M2KAuthRejected)
+          and not isinstance(_connect_err(TimeoutError("timed out")), m2kcal.M2KAuthRejected)
+          and not isinstance(_connect_err(_ce.AuthorizationError(reason="Forbidden", status=403)), m2kcal.M2KAuthRejected))
 
     # connect 整合：401 要是 CalDAV 路徑本身回的才算；試探沒結論要釋放名額
     m2kcal._auth_fail.clear(); m2kcal._probing.clear()

@@ -394,7 +394,8 @@ docker run -d --name m2k-gate-renew \
 
 ### 搭配 fail2ban 在防火牆層封鎖攻擊來源（選配）
 
-驗證失敗會以固定格式寫入 `/data/auth.log`（`M2K_AUTH_LOG` 可改），
+帳密被上游拒絕（CalDAV 回 401）會以固定格式寫入 `/data/auth.log`（`M2K_AUTH_LOG` 可改）；
+mail 伺服器連不上或逾時不寫，免得辦公室出口 IP 因上游故障被封。
 內含真實來源 IP（取自 X-Forwarded-For）：
 
 ```

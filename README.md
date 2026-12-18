@@ -31,6 +31,7 @@ skill/        m2k-calendar skill（供 Claude 匯入）
 | `tests/live_schedule_probe.js` | 排程端點實機探測（瀏覽器 console 貼上） | 沿用瀏覽器登入 | ✅ 2026-09-21 對未分享同事實測 6 PASS |
 | `tests/live_attendee_probe.js` | 加入與會者的延遲實測（需手動開好「與會者」頁籤） | 沿用瀏覽器登入 | ⏳ 待跑 |
 | `tests/test_m2k.py` | 離線單元測試（假資料、免帳密） | — | ✅ 只需 `icalendar` |
+| `tests/test_oauth.py` | OAuth 登入頁、節流、fail2ban 日誌、token 離線測試 | — | ✅ 需 `requirements.txt` |
 | `src/healthcheck.py` | 容器健康檢查（打真實 HTTP，分得出「活著但壞掉」） | — | ✅ 兩種狀態實測 |
 | `docs/m2k-calendar-cli-feasibility.md` | 完整技術分析報告 | — | — |
 
@@ -306,7 +307,7 @@ CI 也有同一支掃描，但那是事後偵測——它 fail 時 commit 已經
    貼上 `tests/live_adb2_probe.js`，跑 `await adb2probe("<部門代碼>")`
    → 10 項斷言，驗「伺服器實際怎麼回應」：端點行為、`adbetype` 值域、分頁邊界、
    遞迴規模、chip 的 `data-id` 格式。可重複跑；輸出含真實通訊錄內容，外流前請斟酌。
-3. **行事曆離線單元測試**：`python3 tests/test_m2k.py`（只需 `pip install icalendar`）
+3. **行事曆離線單元測試**：`python3 tests/test_m2k.py`（只需 `pip install icalendar`）；OAuth 登入頁另有 `python3 tests/test_oauth.py`
    → 驗證 ICS 產生/解析、時間解析、linkify 跳脫、Basic 認證解析。
    caldav 與 requests 都是延遲載入的，純函式測試用不到。
 4. **MCP 煙霧測試**（免真帳密，需 `pip install -r requirements.txt`；CI 每次 push main 都會跑）：

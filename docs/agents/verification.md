@@ -7,11 +7,11 @@ holds only what an agent needs.
 ## Starting the environment
 
 ```sh
-python3 tests/check_no_org_info.py && npm test && python3 tests/test_m2k.py && python3 tests/smoke_mcp.py
+python3 tests/check_no_org_info.py && npm test && python3 tests/test_m2k.py && python3 tests/test_oauth.py && python3 tests/smoke_mcp.py
 ```
 
 <!-- drift:forge github -->
-<!-- drift:entrypoint-cmd python3 tests/check_no_org_info.py && npm test && python3 tests/test_m2k.py && python3 tests/smoke_mcp.py -->
+<!-- drift:entrypoint-cmd python3 tests/check_no_org_info.py && npm test && python3 tests/test_m2k.py && python3 tests/test_oauth.py && python3 tests/smoke_mcp.py -->
 
 It never prompts. A step needing a human aborts non-zero naming the
 prerequisite — see Human prerequisites below.
@@ -33,6 +33,7 @@ and which command lists them.
 | The company-information scan alone (the pre-commit hook runs it too) | `python3 tests/check_no_org_info.py` |
 | Userscript tests (jsdom) | `npm test` |
 | Python unit tests: the one big file, about 900 checks | `python3 tests/test_m2k.py` |
+| OAuth bridge: login page, throttling, fail2ban log, tokens | `python3 tests/test_oauth.py` |
 | Server transport and auth flows | `python3 tests/smoke_mcp.py` |
 
 The scan stays first: committed text is public, and a hit costs more the later it is found. CI runs one more
@@ -101,6 +102,7 @@ rather than recording it here as one this repo cannot run.
 <!-- Machine-checkable facts for scripts/check-drift.sh: one marker per file this document relies on. -->
 <!-- drift:file tests/smoke_mcp.py -->
 <!-- drift:file tests/test_m2k.py -->
+<!-- drift:file tests/test_oauth.py -->
 <!-- drift:file tests/check_no_org_info.py -->
 <!-- drift:file tests/calendar.test.mjs -->
 <!-- drift:file requirements.txt -->

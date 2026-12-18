@@ -17,6 +17,7 @@ m2k OAuth bridge — 讓 claude.ai Connectors（手機/網頁版）能連 m2k MC
 需要：pip install cryptography（其餘同 MCP server）。
 """
 import datetime as dt
+import html
 import json
 import os
 import secrets
@@ -223,12 +224,12 @@ class M2KOAuthProvider:
         return (len(self._fails.get(ip, [])) >= FAIL_LIMIT_IP
                 or len(self._fails.get("*", [])) >= FAIL_LIMIT_GLOBAL)
 
-    def _record_fail(self, ip: str) -> None:
+    def _record_fail(self, ip: str, log: bool = True) -> None:
         now = time.time()
         self._fails.setdefault(ip, []).append(now)
         self._fails.setdefault("*", []).append(now)
         # 固定格式寫入失敗日誌，供主機層 fail2ban 監看並在防火牆 ban 掉來源
-        path = os.environ.get("M2K_AUTH_LOG")
+        path = os.environ.get("M2K_AUTH_LOG") if log else None
         if path:
             try:
                 try:
@@ -238,7 +239,7 @@ class M2KOAuthProvider:
                     pass
                 with open(path, "a") as f:
                     f.write(time.strftime("%Y-%m-%d %H:%M:%S")
-                            + f" m2k-login-fail ip={ip}\n")
+                            + f" m2k-login-fail ip={m2kcal.log_field(ip)}\n")   # XFF 是外部輸入：不能夾帶出第二個 ip= 欄位
             except OSError as e:
                 if not getattr(self, "_authlog_warned", False):
                     self._authlog_warned = True
@@ -247,7 +248,8 @@ class M2KOAuthProvider:
                           file=sys.stderr)
 
     def _login_html(self, txn: str, error: str = "") -> str:
-        err = f'<p class="err">{error}</p>' if error else ""
+        # 訊息可能夾帶上游回的文字（webmail 的錯誤訊息、導向路徑），一律跳脫再放進頁面
+        err = f'<p class="err">{html.escape(error)}</p>' if error else ""
         howto = ('<p class="note">已登入的 webmail → F12 → Network → 任一請求 → Request Headers → '
                  '複製<b>整串</b> Cookie 的值（要含 _oauth2_proxy_0／_oauth2_proxy_1；key 不用，'
                  '伺服器會用應用程式專用密碼自己換）。</p>')
@@ -385,14 +387,20 @@ code{{background:#f1f5f9;border-radius:4px;padding:1px 5px;font-size:12px;word-b
         auth = (os.environ.get("M2K_URL", m2kcal.DEFAULT_URL), user, pwd)
         try:
             await anyio.to_thread.run_sync(lambda: m2kcal.connect(auth, track=False))
-        except m2kcal.M2KError:
-            self._record_fail(ip)
+        except m2kcal.M2KError as e:
+            rejected = isinstance(e, m2kcal.M2KAuthRejected)
+            # 節流與嘗試次數照算（保護上游，不確定是不是密碼錯也一樣）；fail2ban 日誌只記上游明確回 401 的，
+            # 否則 mail 伺服器暫時連不上時，同一個辦公室出口 IP 多按幾次就會被防火牆封掉
+            self._record_fail(ip, log=rejected)
             entry["tries"] += 1
             if entry["tries"] >= MAX_LOGIN_TRIES:
-                del self._pending[txn]
+                self._pending.pop(txn, None)
                 return self._page(self._login_html(
                     "", "嘗試次數過多，此授權交易已作廢，請回到用戶端重新連接。"), 429)
-            return self._page(self._login_html(txn, "驗證失敗：帳號或應用程式專用密碼不正確。"), 401)
+            if rejected:
+                return self._page(self._login_html(txn, "驗證失敗：帳號或應用程式專用密碼不正確。"), 401)
+            return self._page(self._login_html(
+                txn, "暫時無法向 mail 伺服器驗證（連線失敗或逾時），請稍後再試。"), 502)
         if cookie:
             # 有貼 Cookie 就順手驗一次（查自己一小段），壞的當場退回，免得連上後才發現查不到。
             # 有閘門 cookie 時走和日後呼叫相同的路：帶著它用應用程式專用密碼換 key，再查
@@ -408,7 +416,12 @@ code{{background:#f1f5f9;border-radius:4px;padding:1px 5px;font-size:12px;word-b
                 return self._page(self._login_html(txn, f"帳密正確，但 webmail 驗證沒過（Cookie 或 webmail 登入）：{err}"), 401)
             cookie = gate or cookie     # token 只封閘門 cookie：key 短效、伺服器會自己換，不必帶進去
 
-        del self._pending[txn]
+        # 上面等上游的時候，同一筆交易可能被另一個分頁／重送搶先完成：只讓一個發出授權碼
+        if self._pending.pop(txn, None) is None:
+            if txn in self._done:
+                return self._page(self._completed_html())
+            return self._page(self._login_html(
+                "", "此授權階段已失效或已過期。若尚未連上，請回到用戶端重新連接一次。"), 400)
         code = secrets.token_urlsafe(32)
         self._codes[code] = CredAuthorizationCode(
             code=code,
