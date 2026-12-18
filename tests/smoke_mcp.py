@@ -30,9 +30,9 @@ from mcp.client.streamable_http import streamable_http_client
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "src"))
 SRV = os.path.join(ROOT, "src", "m2k_mcp_server.py")
-PORT = 8971        # 煙霧測試專用埠，避免撞正式部署的 8763
-PORT_OAUTH = 8972
-PORT_HOST = 8973
+PORT = int(os.environ.get("M2K_SMOKE_PORT", "8971"))        # 煙霧測試專用埠，避免撞正式部署的 8763
+PORT_OAUTH = PORT + 1       # OAuth 模式與 Host 白名單探測各用主埠之後的一個埠：
+PORT_HOST = PORT + 2        # 一次跑占用連續 3 個埠，多個 agent 同機並行時 M2K_SMOKE_PORT 至少相隔 3
 ERAS = ("legacy", "2026-07-28")
 
 
