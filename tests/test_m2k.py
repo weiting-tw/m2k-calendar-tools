@@ -4198,6 +4198,8 @@ class _Page39:
             return _El39(on_click=lambda: (self.clicked.append("kmsi"), setattr(self, "i", self.i + 1)))
         if sel == "#passwordError" and f.get("wrong"):
             return _El39("incorrect")
+        if sel == '[data-value="FidoKey"]' and f.get("fido"):
+            return _El39(on_click=lambda: (self.clicked.append("fido"), setattr(self, "i", self.i + 1)))
         if sel == 'input[name="passwd"]' and f.get("pwd"):
             return _El39()
         return None
@@ -4545,6 +4547,8 @@ class _LoginPage39(_Page39):
 
     def goto(self, *a, **k):
         self.events.append("goto")
+        ctx = getattr(self, "ctx", None)
+        self.cdp_at_goto = [c[0] for c in ctx.cdp.calls] if ctx else None      # 開頁當下已經送出哪些 CDP 指令
 
     def wait_for_selector(self, sel, timeout=None):
         self.waited.append(sel)
@@ -4554,9 +4558,30 @@ class _LoginPage39(_Page39):
         self.click_log.append(sel)
 
 
+class _Cdp41:
+    """假的 CDP session：記下送出的指令；getCredentials 回傳 creds（簽章計數已前進的狀態）。"""
+    def __init__(self):
+        self.calls, self.creds, self.fail_get = [], [], False
+
+    def send(self, method, params=None):
+        self.calls.append((method, params))
+        if method == "WebAuthn.getCredentials" and self.fail_get:
+            raise RuntimeError("boom")
+        if method == "WebAuthn.addVirtualAuthenticator":
+            return {"authenticatorId": "AUTH1"}
+        if method == "WebAuthn.getCredentials":
+            return {"credentials": self.creds}
+        return {}
+
+
 class _LoginCtx39(_Ctx39):
     def __init__(self, page):
         self.page = page
+        self.cdp = _Cdp41()
+
+    def new_cdp_session(self, page):
+        self.page.events.append("cdp")
+        return self.cdp
 
     def add_init_script(self, script):
         self.page.events.append(("init", script))
@@ -4569,10 +4594,13 @@ class _LoginCtx39(_Ctx39):
         pass
 
 
-def _run_login39(frames, password, totp=None, timeout=30):
+def _run_login39(frames, password, totp=None, timeout=30, creds=None, cdp_fail=False, **extra):
     filled = []
     page = _LoginPage39(frames, filled)
     ctx = _LoginCtx39(page)
+    ctx.cdp.creds = creds or []
+    ctx.cdp.fail_get = cdp_fail
+    page.ctx = ctx
 
     class _Browser:
         def new_context(self, **k):
@@ -4612,7 +4640,7 @@ def _run_login39(frames, password, totp=None, timeout=30):
     seen = []
     try:
         try:
-            res, err = _arg.login_once(_HOST39, "a@example.test", password, totp, on_number=seen.append, approval_timeout=timeout), None
+            res, err = _arg.login_once(_HOST39, "a@example.test", password, totp, on_number=seen.append, approval_timeout=timeout, **extra), None
         except RuntimeError as e:
             res, err = None, e.args
     finally:
@@ -4788,6 +4816,428 @@ _payload = _seal.unseal(_seal.key_from_text(open(_pre + ".key").read()), open(_p
 check("seal_renew_secret：有填 TOTP 金鑰 → 照舊封存（要比對驗證碼）", _rc == 0 and _payload.get("totp_secret") == "JBSWY3DPEHPK3PXP" and len(_asked) == 1)
 _rc, _asked, _pre = _run_seal39(["", ""], out="seal39c")
 check("seal_renew_secret：密碼是空的 → 取消、不產生檔案", str(_rc).startswith("exit:") and not os.path.exists(_pre + ".enc"))
+
+# 39b) passkey 模式：軟體通行金鑰（虛擬 authenticator 簽名登入，不要密碼、不要人核准）
+_gcl41 = _load33("gate_cookie_lib")
+_rp41 = _load33("register_gate_passkey")
+_pk41 = {"credentialId": "CID", "isResidentCredential": True, "rpId": "login.example.test", "privateKey": "PRIV-SECRET",
+         "userHandle": "UH", "signCount": 1}
+_now41 = {**_pk41, "signCount": 5}
+
+
+class _Alt41(_Page39):
+    """偶數輪（page.i 為偶數）讀頁面就丟例外、奇數輪正常：例外與成功交錯，從來沒有連續超過 1 次。"""
+    def query_selector(self, sel):
+        if self.i % 2 == 0 and self.i < 30:
+            raise ValueError("Execution context was destroyed")
+        return super().query_selector(sel)
+
+
+class _Flaky41(_Page39):
+    """前 3 次讀頁面都丟例外（換頁當下 Playwright 會這樣），之後正常。"""
+    n = 0
+
+    def query_selector(self, sel):
+        _Flaky41.n += 1
+        if _Flaky41.n <= 3:
+            raise ValueError("Execution context was destroyed")
+        return super().query_selector(sel)
+
+
+def _run_wp41(frames, timeout=30, page_cls=_Page39):
+    page = page_cls(frames)
+    sv = (_arg.time.time, _arg.time.sleep)
+    _clock39[0] = 1000.0
+    _arg.time.time = lambda: _clock39[0]
+
+    def _sl(s_):
+        _clock39[0] += s_
+        page.i += 1
+    _arg.time.sleep = _sl
+    try:
+        try:
+            res, err = _arg._wait_passkey(page, _Ctx39(), _HOST39, timeout), None
+        except RuntimeError as e:
+            res, err = None, e.args
+    finally:
+        _arg.time.time, _arg.time.sleep = sv
+    return res, err, page
+
+
+_res, _err, _pg = _run_wp41([{}, {}, _DONE39])
+check("_wait_passkey：頁面自己往前走、回到 host → 直接回通行證與到期時間", _res == ("_oauth2_proxy_0=G", 1900000000) and _err is None)
+_res, _err, _pg = _run_wp41([{"pwd": True}] * 4 + [_DONE39])
+check("_wait_passkey：密碼欄只出現 4 秒（剛送出帳號、還沒換頁）不算不接受，照常等到登入完成", _res is not None and _err is None)
+_res, _err, _pg = _run_wp41([{"pwd": True}] * 5 + [_DONE39])
+check("_wait_passkey：密碼欄連續 5 次輪詢都在 → 當下就回報，不會因為之後頁面又前進而放過（門檻有上限）",
+      _err == ("login", "passkey_not_accepted") and _res is None)
+_res, _err, _pg = _run_wp41([{"pwd": True}] * 8)
+check("_wait_passkey：連續 5 秒都看得到密碼欄 → (login, passkey_not_accepted)，不等到逾時、不亂填密碼",
+      _err == ("login", "passkey_not_accepted") and _res is None)
+_res, _err, _pg = _run_wp41([{"fido": True}, _DONE39])
+check("_wait_passkey：停在驗證方式選單 → 點『通行金鑰』那一項（用 data-value，不靠語系文字）", _pg.clicked == ["fido"] and _res is not None)
+_res, _err, _pg = _run_wp41([{"kmsi": True}, _DONE39])
+check("_wait_passkey：登入後的『保持登入？』→ 按否再取通行證", _pg.clicked == ["kmsi"] and _res is not None)
+_Flaky41.n = 0
+_res, _err, _pg = _run_wp41([_DONE39], page_cls=_Flaky41)
+check("_wait_passkey：換頁當下讀頁面丟暫時性例外（連續 3 次）→ 不當成失敗，等頁面穩了照樣拿到通行證", _res is not None and _err is None)
+_res, _err, _pg = _run_wp41([{}] * 31 + [_DONE39], timeout=60, page_cls=_Alt41)
+check("_wait_passkey：暫時性例外與成功輪詢交錯（累計 15 次、但從不連續）→ 不算失敗（『連續』才計次，成功一輪就歸零）",
+      _res is not None and _err is None)
+_res, _err, _pg = _run_wp41([{}], page_cls=_BadPage39)
+check("_wait_passkey：例外一直丟（連續超過 8 次）→ (mfa, 例外型別)，不會卡到逾時", _err == ("mfa", "ValueError"))
+_res, _err, _pg = _run_wp41([{}], timeout=5)
+check("_wait_passkey：一直沒登入完成 → (mfa, passkey_timeout)", _err == ("mfa", "passkey_timeout"))
+check("passkey_not_accepted 不是致命失敗（我們從不填密碼、重試不會鎖帳號；也可能只是畫面流程不同），照一般失敗計次",
+      "passkey_not_accepted" not in _arg._FATAL_REASONS)
+
+# login_once 的 passkey 分支
+_got41 = []
+_res, _err, _seen, _pg, _filled = _run_login39([_DONE39], "", None, creds=[{"credentialId": "OTHER", "signCount": 9}, _now41],
+                                               passkey=_pk41, on_passkey=_got41.append)
+_cdp41 = _pg.ctx.cdp
+check("login_once（passkey）：不隱藏 WebAuthn、先掛虛擬 authenticator 再開頁、只填帳號、不碰密碼欄、登入後回通行證",
+      _res == ("_oauth2_proxy_0=G", 1900000000) and _err is None and _filled == ["a@example.test"]
+      and _pg.events[:3] == ["new_page", "cdp", "goto"] and not any(isinstance(e, tuple) and e[0] == "init" for e in _pg.events)
+      and 'input[name="passwd"]' not in _pg.waited and _pg.click_log.count("#idSIButton9") == 1)
+check("login_once（passkey）：開頁（goto）當下，虛擬 authenticator 與封存的金鑰都已經就位（不然第一個簽名要求就落空）",
+      _pg.cdp_at_goto == ["WebAuthn.enable", "WebAuthn.addVirtualAuthenticator", "WebAuthn.addCredential"])
+check("login_once（passkey）：CDP 指令依序是 enable → 加虛擬 authenticator（共用設定）→ 放進封存的金鑰 → 收尾讀回最新狀態",
+      _cdp41.calls == [("WebAuthn.enable", {"enableUI": False}),
+                       ("WebAuthn.addVirtualAuthenticator", {"options": _gcl41.VIRTUAL_AUTHENTICATOR}),
+                       ("WebAuthn.addCredential", {"authenticatorId": "AUTH1", "credential": _pk41}),
+                       ("WebAuthn.getCredentials", {"authenticatorId": "AUTH1"})])
+check("login_once（passkey）：on_passkey 收到同一把金鑰（依 credentialId 對）的最新狀態（簽章計數前進）", _got41 == [_now41])
+_got41b = []
+_res, _err, _seen, _pg, _filled = _run_login39([{"pwd": True}] * 8, "", None, creds=[_now41], passkey=_pk41, on_passkey=_got41b.append)
+check("login_once（passkey）：登入失敗也照樣把簽章計數狀態交出去（Entra 那邊的計數已經前進了）",
+      _err == ("login", "passkey_not_accepted") and _got41b == [_now41])
+_res, _err, _seen, _pg, _filled = _run_login39([{"pwd": True}] * 8, "", None, creds=[_now41], passkey=_pk41,
+                                               on_passkey=lambda c: (_ for _ in ()).throw(OSError("disk")))
+check("login_once（passkey）：收尾存計數丟例外，不會蓋掉真正的失敗原因", _err == ("login", "passkey_not_accepted"))
+_lg41 = _io.StringIO()
+with _ctxlib.redirect_stderr(_lg41):
+    _res, _err, _seen, _pg, _filled = _run_login39([_DONE39], "", None, creds=[_now41], cdp_fail=True, passkey=_pk41, on_passkey=_got41b.append)
+check("login_once（passkey）：收尾讀不回金鑰狀態 → 登入結果照回，但日誌留一行 stage=reseal（只有例外型別，沒有內容）",
+      _res == ("_oauth2_proxy_0=G", 1900000000) and _err is None and "stage=reseal reason=RuntimeError" in _lg41.getvalue()
+      and "boom" not in _lg41.getvalue())
+_lg41 = _io.StringIO()
+with _ctxlib.redirect_stderr(_lg41):
+    _res, _err, _seen, _pg, _filled = _run_login39([_DONE39], "", None, creds=[{"credentialId": "OTHER"}], passkey=_pk41, on_passkey=_got41b.append)
+check("login_once（passkey）：收尾在虛擬 authenticator 裡找不到那把金鑰 → 日誌留 reason=credential_missing",
+      _res is not None and "stage=reseal reason=credential_missing" in _lg41.getvalue())
+_res, _err, _seen, _pg, _filled = _run_login39([_DONE39], "pw", None)
+check("login_once：沒給 passkey 時完全沒碰 CDP（原本的 approval／totp 流程不變）", _pg.ctx.cdp.calls == [] and "cdp" not in _pg.events)
+
+# attempt（passkey）
+_sec41 = os.path.join(_sd39, "renew-pk.enc")
+
+
+def _seal41(cred):
+    open(_sec41, "wb").write(_seal.seal(_rk39, cred))
+
+
+_cap41 = {}
+_pkdict41 = {"email": "pk@example.test", "passkey": _pk41}
+
+
+def _login_pk41(host, email, pw, totp, **k):
+    _cap41.update(email=email, pw=pw, totp=totp, k=k)
+    k["on_passkey"]({**_pk41, "signCount": 4})
+    return ("_oauth2_proxy_0=PK", 1900000000.0)
+
+
+def _run_attempt41(login_fn, secret_path=None, **kw):
+    sv = (_arg.login_once, _arg.gate_status, _arg._tg_send, _arg._TG)
+    sent = []
+    _arg.login_once, _arg.gate_status = login_fn, (lambda h, g: 202)
+    _arg._tg_send = lambda tok, chat, text: sent.append(text) or True
+    _arg._TG = ("tok", "chat")
+    buf = _io.StringIO()
+    try:
+        with _ctxlib.redirect_stderr(buf):
+            ok = _arg.attempt(_HOST39, secret_path or _sec41, _rk39, _gf39, expiry_path=_ef39, mode="passkey", approval_timeout=180, **kw)
+    finally:
+        _arg.login_once, _arg.gate_status, _arg._tg_send, _arg._TG = sv
+    return ok, buf.getvalue(), sent
+
+
+_seal41({**_pkdict41, "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"})
+_ok, _log41, _sent41 = _run_attempt41(_login_pk41)
+check("attempt（passkey）：帶封存的金鑰登入；密碼與 TOTP 金鑰（就算封存檔裡有）都不交給登入；不傳數字、不傳預告",
+      _ok is True and _cap41["email"] == "pk@example.test" and _cap41["pw"] == "" and _cap41["totp"] is None
+      and _cap41["k"]["passkey"] == _pk41 and _cap41["k"]["on_number"] is None and not any("預告" in m for m in _sent41))
+check("attempt（passkey）：成功 → 通行證與到期記錄都寫了，Telegram 通知『通行證已更新』，日誌與通知都不含私鑰",
+      open(_gf39, encoding="utf-8").read() == "_oauth2_proxy_0=PK" and _arg._read_expiry(_ef39) == 1900000000.0
+      and "通行證已更新" in _sent41[-1] and "PRIV-SECRET" not in _log41 and all("PRIV-SECRET" not in m for m in _sent41))
+_back41 = _seal.unseal(_rk39, open(_sec41, "rb").read())
+check("attempt（passkey）：簽章計數前進 → 新狀態封回去（只留帳號與金鑰），舊檔備份已清掉",
+      _back41 == {"email": "pk@example.test", "passkey": {**_pk41, "signCount": 4}} and not os.path.exists(_sec41 + ".prev"))
+
+_seal41(_pkdict41)
+_bytes41 = open(_sec41, "rb").read()
+_ok, _log41, _sent41 = _run_attempt41(lambda h, e, pw, t, **k: (k["on_passkey"](dict(_pk41)), ("_oauth2_proxy_0=PK", 1900000000.0))[1])
+check("attempt（passkey）：計數沒變就不重寫封存檔", _ok is True and open(_sec41, "rb").read() == _bytes41)
+
+_sv41 = _arg.atomic_write_backup
+
+
+def _awb_ro41(path, data, *a, **k):
+    if path == _sec41:          # 只有封存檔寫不進去；通行證檔照常寫
+        raise OSError("read-only")
+    return _sv41(path, data, *a, **k)
+
+
+_arg.atomic_write_backup = _awb_ro41
+try:
+    _ok, _log41, _sent41 = _run_attempt41(_login_pk41)
+finally:
+    _arg.atomic_write_backup = _sv41
+check("attempt（passkey）：封存檔寫不進去 → 只記警告（stage=reseal）、登入照樣算成功、原檔不動",
+      _ok is True and "stage=reseal reason=OSError" in _log41 and open(_sec41, "rb").read() == _bytes41)
+check("attempt（passkey）：計數封不回去 → 有 Telegram 就通知（不然要等下次被拒才發現），通知不含私鑰",
+      any("簽章計數沒有存回" in m for m in _sent41) and all("PRIV-SECRET" not in m for m in _sent41))
+
+_real41 = _arg.secret_seal.unseal
+_n41 = [0]
+
+
+def _unseal_lie41(key, blob):
+    _n41[0] += 1
+    return _real41(key, blob) if _n41[0] == 1 else {"email": "x", "passkey": {"credentialId": "WRONG"}}
+
+
+_arg.secret_seal.unseal = _unseal_lie41
+try:
+    _ok, _log41, _sent41 = _run_attempt41(_login_pk41)
+finally:
+    _arg.secret_seal.unseal = _real41
+check("attempt（passkey）：封回去後讀回來對不上 → 還原舊檔、記警告（reason=verify_failed），不留壞檔",
+      _ok is True and "stage=reseal reason=verify_failed" in _log41 and open(_sec41, "rb").read() == _bytes41
+      and not os.path.exists(_sec41 + ".prev"))
+
+_sv41r = _arg.restore_backup
+_arg.restore_backup = lambda path: (_ for _ in ()).throw(OSError("ro")) if path == _sec41 else _sv41r(path)
+_arg.secret_seal.unseal = _unseal_lie41
+_n41[0] = 0
+try:
+    _ok, _log41, _sent41 = _run_attempt41(_login_pk41)
+finally:
+    _arg.secret_seal.unseal = _real41
+    _arg.restore_backup = _sv41r
+check("attempt（passkey）：還原舊檔時也寫不進去 → 記 restore_OSError 與 verify_failed，登入結果照回，不崩",
+      _ok is True and "stage=reseal reason=restore_OSError" in _log41 and "stage=reseal reason=verify_failed" in _log41)
+_seal41(_pkdict41)
+_sv41c = _arg.cleanup_backup
+_arg.cleanup_backup = lambda path: (_ for _ in ()).throw(OSError("ro")) if path == _sec41 else _sv41c(path)     # 只讓封存檔的清理失敗
+try:
+    _ok, _log41, _sent41 = _run_attempt41(_login_pk41)
+finally:
+    _arg.cleanup_backup = _sv41c
+check("attempt（passkey）：封成功但清不掉 .prev → 不當成失敗（備份是同一把金鑰、600），新計數已經在封存檔裡",
+      _ok is True and "stage=reseal" not in _log41
+      and _seal.unseal(_rk39, open(_sec41, "rb").read())["passkey"]["signCount"] == 4)
+for _f41 in (_sec41 + ".prev", _sec41 + ".new"):
+    if os.path.exists(_f41):
+        os.remove(_f41)
+
+_seal41({"email": "pk@example.test", "password": "p"})
+_called41 = []
+_ok, _log41, _sent41 = _run_attempt41(lambda *a, **k: _called41.append(1))
+check("attempt（passkey）：封存檔沒有 passkey → False（reason=no_passkey），完全不登入",
+      _ok is False and _called41 == [] and _arg._last_failure == ("secret", "no_passkey"))
+_seal41(_pkdict41)
+_ok, _log41, _sent41 = _run_attempt41(lambda *a, **k: (_ for _ in ()).throw(RuntimeError("login", "passkey_not_accepted")))
+check("attempt（passkey）：Entra 不接受金鑰 → False，日誌與 Telegram 帶 stage／reason，並記下最近的失敗",
+      _ok is False and "reason=passkey_not_accepted" in _log41 and "reason=passkey_not_accepted" in _sent41[-1]
+      and _arg._last_failure == ("login", "passkey_not_accepted"))
+
+# 鎖：同一時間只有一份「讀封存檔→登入→封回計數」
+_seal41(_pkdict41)
+_fd1 = _arg._lock_secret(_sec41)
+_fd2 = _arg._lock_secret(_sec41)
+check("_lock_secret：第一份拿得到鎖；有人拿著時第二份拿不到（None）", _fd1 is not None and _fd2 is None)
+_bytes41 = open(_sec41, "rb").read()
+_called41 = []
+_ok, _log41, _sent41 = _run_attempt41(lambda *a, **k: _called41.append(1))
+check("attempt（passkey）：別人正在登入（鎖被占用）→ False（secret／busy），完全不登入、封存檔不動",
+      _ok is False and _called41 == [] and _arg._last_failure == ("secret", "busy") and open(_sec41, "rb").read() == _bytes41)
+os.close(_fd1)
+_ok, _log41, _sent41 = _run_attempt41(_login_pk41)
+_fd3 = _arg._lock_secret(_sec41)
+check("attempt（passkey）：鎖放掉之後照常登入，而且結束時把鎖放掉（下一份拿得到）", _ok is True and _fd3 is not None)
+os.close(_fd3)
+_seal41(_pkdict41)
+_ok, _log41, _sent41 = _run_attempt41(lambda *a, **k: (_ for _ in ()).throw(RuntimeError("login", "passkey_not_accepted")))
+_fd3 = _arg._lock_secret(_sec41)
+check("attempt（passkey）：登入失敗也會放掉鎖", _ok is False and _fd3 is not None)
+os.close(_fd3)
+_sv41o = _arg._lock_secret
+_arg._lock_secret = lambda path: (_ for _ in ()).throw(PermissionError("ro"))
+try:
+    _called41 = []
+    _ok, _log41, _sent41 = _run_attempt41(lambda *a, **k: _called41.append(1))
+finally:
+    _arg._lock_secret = _sv41o
+check("attempt（passkey）：鎖檔開不了（/secret 唯讀）→ False（secret／PermissionError），不登入（封不回計數就別登入）",
+      _ok is False and _called41 == [] and _arg._last_failure == ("secret", "PermissionError"))
+_seal39({"email": "a@example.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"})
+_fd4 = _arg._lock_secret(_sec39)
+_ok, _log41, _sent41 = _run_attempt39(_login_ok39, mode="approval")
+os.close(_fd4)
+check("attempt（非 passkey 模式）：不看鎖（就算有人拿著鎖）照常登入", _ok is True)
+check("_transient：passkey 的 secret／busy 不計次（這一輪根本沒登入）；其他 secret 失敗照樣計次",
+      _arg._transient("secret", "busy") and not _arg._transient("secret", "no_passkey") and not _arg._transient("secret", "unseal_failed"))
+
+# main（passkey）
+_exp41 = time.time() + 30 * 3600
+_r = _run_main39(env={"M2K_RENEW_MODE": "passkey"})
+check("main（passkey）：不需要 Telegram、不傳預告、不等 _LEAD_S 就登入；mode 交給 attempt",
+      _r["rc"] == 0 and len(_r["calls"]) == 1 and _r["calls"][0]["mode"] == "passkey" and _r["sleeps"] == [] and _r["sent"] == [])
+_r = _run_main39(env={**_TGENV39, "M2K_RENEW_MODE": "passkey"})
+check("main（passkey）：就算設了 Telegram 也不傳預告（沒有人要等數字）", _r["sent"] == [] and len(_r["calls"]) == 1)
+_r = _run_main39(env={"M2K_RENEW_MODE": "passkey", "M2K_RENEW_ACTIVE_HOURS": None}, in_window=False)
+check("main（passkey）：預設不限時段（全程無人，半夜也能換），跟 approval 不一樣", len(_r["calls"]) == 1)
+_r = _run_main39(env={"M2K_RENEW_MODE": "passkey"}, expiry=_exp41, gs=lambda h, g: 202)
+check("main（passkey）：預設提早 24 小時（跟 totp 一樣）→ 剩 30 小時還不用換", _r["calls"] == [] and "reason=not_due" in _r["out"])
+_r = _run_main39(env={"M2K_RENEW_MODE": "passkey"}, expiry=time.time() + 20 * 3600, gs=lambda h, g: 202)
+check("main（passkey）：剩 20 小時 → 開始換", len(_r["calls"]) == 1)
+_r = _run_main39(env={"M2K_RENEW_MODE": "passkey"}, attempt_ret=False, attempt_failure=("login", "passkey_not_accepted"))
+check("main（passkey）：passkey_not_accepted → 失敗次數只 +1（不是一次就暫停），之後照 12 小時冷卻再試",
+      _r["rc"] == 1 and _r["fails"][0] == 1 and _r["fails"][1] > 0)
+_r = _run_main39(env={"M2K_RENEW_MODE": "passkey"}, attempt_ret=False, attempt_failure=("secret", "busy"))
+check("main（passkey）：別人正在登入（secret／busy）→ 不計次、也不用等 12 小時（下個檢查週期再來）",
+      _r["rc"] == 1 and _r["fails"] == (0, 0.0))
+_r = _run_main39(env={**_TGENV39, "M2K_RENEW_MODE": "passkey"}, attempt_ret=False, attempt_failure=("login", "passkey_not_accepted"),
+                 fails=(2, time.time() - 13 * 3600))
+check("main（passkey）：第 3 次連續失敗 → 暫停並通知（訊息不寫成「密碼錯誤」）",
+      _r["fails"][0] == 3 and any("已暫停" in m for m in _r["sent"]) and all("密碼錯誤" not in m for m in _r["sent"]))
+_r = _run_main39(env={"M2K_RENEW_MODE": "foo"})
+check("main：不認得的模式 → 啟動就結束，說明有 passkey 這個選項", str(_r["rc"]).startswith("exit:") and "passkey" in _r["rc"])
+_r = _run_main39(env={"M2K_RENEW_MODE": "passkey", "M2K_RENEW_KEY": None})
+check("main（passkey）：沒給解密金鑰 → 啟動就結束（passkey 要封存檔）", str(_r["rc"]).startswith("exit:") and "M2K_RENEW_KEY" in _r["rc"])
+
+# 封存檔寫入要 fsync（passkey 模式的封存檔是唯一一份私鑰，斷電不能留下半個檔）
+_af41 = _load33("atomic_file")
+_fs41 = []
+_sv_fsync41 = os.fsync
+os.fsync = lambda fd: _fs41.append(os.fstat(fd).st_size)
+try:
+    _af_path41 = os.path.join(_sd39, "fsync-test")
+    _af41.atomic_write_backup(_af_path41, b"0123456789")
+finally:
+    os.fsync = _sv_fsync41
+check("atomic_write_backup：資料寫完、改名之前先 fsync（fsync 當下檔案已經是完整內容）；結果檔內容正確、權限 600",
+      _fs41 == [10] and open(_af_path41, "rb").read() == b"0123456789" and oct(os.stat(_af_path41).st_mode & 0o777) == "0o600")
+
+# 註冊腳本（register_gate_passkey.py）
+check("register：虛擬 authenticator 設定與無人值守登入共用同一份（註冊與登入才會被同樣接受）",
+      _rp41.VIRTUAL_AUTHENTICATOR == _gcl41.VIRTUAL_AUTHENTICATOR == _arg.VIRTUAL_AUTHENTICATOR
+      and _gcl41.VIRTUAL_AUTHENTICATOR["hasResidentKey"] and _gcl41.VIRTUAL_AUTHENTICATOR["isUserVerified"]
+      and _gcl41.VIRTUAL_AUTHENTICATOR["automaticPresenceSimulation"] and _gcl41.VIRTUAL_AUTHENTICATOR["protocol"] == "ctap2")
+check("register：pick_credential 挑最後一把「可探索且有私鑰」的憑證；沒有就 None",
+      _rp41.pick_credential([{"isResidentCredential": True, "privateKey": "a", "credentialId": "1"},
+                             {"isResidentCredential": False, "privateKey": "b", "credentialId": "2"},
+                             {"isResidentCredential": True, "privateKey": "c", "credentialId": "3"}])["credentialId"] == "3"
+      and _rp41.pick_credential([{"isResidentCredential": False, "privateKey": "b", "credentialId": "2"}]) is None
+      and _rp41.pick_credential([{"isResidentCredential": True, "credentialId": "4"}]) is None
+      and _rp41.pick_credential([]) is None)
+
+
+class _RegPage41:
+    def __init__(self):
+        self.urls = []
+
+    def goto(self, url, **k):
+        self.urls.append(url)
+
+
+class _RegCtx41:
+    def __init__(self, creds):
+        self.cdp = _Cdp41()
+        self.cdp.creds = creds
+        self.pages = [_RegPage41()]
+        self.closed = self.launched = False
+
+    def new_cdp_session(self, page):
+        return self.cdp
+
+    def close(self):
+        self.closed = True
+
+
+def _run_reg41(creds, out, done):
+    ctx = _RegCtx41(creds)
+
+    class _PW:
+        class chromium:
+            @staticmethod
+            def launch_persistent_context(*a, **k):
+                ctx.launched = True
+                return ctx
+
+    class _CM:
+        def __enter__(self):
+            return _PW()
+
+        def __exit__(self, *a):
+            return False
+
+    sync_api = _types.ModuleType("playwright.sync_api")
+    sync_api.sync_playwright = lambda: _CM()
+    pkg = _types.ModuleType("playwright")
+    pkg.sync_api = sync_api
+    fakes = {"playwright": pkg, "playwright.sync_api": sync_api}
+    saved = {k: sys.modules.get(k) for k in fakes}
+    sys.modules.update(fakes)
+    buf = _io.StringIO()
+    try:
+        try:
+            with _ctxlib.redirect_stdout(buf):
+                rc = _rp41.main(["--out", out, "--email", "reg@example.test", "--done-file", done])
+        except SystemExit as e:
+            rc = f"exit:{e}"
+    finally:
+        for k, v in saved.items():
+            if v is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = v
+    return rc, buf.getvalue(), ctx
+
+
+_done41 = os.path.join(_sd39, "pk-done")
+open(_done41, "w").close()
+_out41 = os.path.join(_sd39, "reg-out")
+_rc, _txt, _rctx = _run_reg41([{"credentialId": "OLD", "isResidentCredential": False, "privateKey": "x"}, _pk41], _out41, _done41)
+_regkey41 = _seal.key_from_text(open(_out41 + ".key").read())
+check("register：照視窗操作完成後匯出新註冊的金鑰，加密封成 .enc（只有帳號與金鑰）、金鑰另存 .key，兩個檔都是 600",
+      _rc == 0 and _seal.unseal(_regkey41, open(_out41 + ".enc", "rb").read()) == {"email": "reg@example.test", "passkey": _pk41}
+      and oct(os.stat(_out41 + ".enc").st_mode & 0o777) == "0o600" and oct(os.stat(_out41 + ".key").st_mode & 0o777) == "0o600")
+check("register：視窗掛的是共用的虛擬 authenticator、開的是安全性資訊頁、結束後關掉視窗；螢幕輸出不含私鑰",
+      [c[0] for c in _rctx.cdp.calls] == ["WebAuthn.enable", "WebAuthn.addVirtualAuthenticator", "WebAuthn.getCredentials"]
+      and _rctx.cdp.calls[1][1] == {"options": _gcl41.VIRTUAL_AUTHENTICATOR}
+      and _rctx.pages[0].urls == [_rp41.START_URL] and _rctx.closed and "PRIV-SECRET" not in _txt and "rpId=login.example.test" in _txt)
+_pw41 = os.path.join(_sd39, "pre-existing")
+open(_pw41, "w").write("old")
+os.chmod(_pw41, 0o644)
+_rp41._write_private(_pw41, b"new-secret")
+check("register：目標檔已存在且權限寬鬆（644）時，寫入後仍是 600、內容是新的（os.open 的 mode 對既有檔不生效）",
+      oct(os.stat(_pw41).st_mode & 0o777) == "0o600" and open(_pw41, "rb").read() == b"new-secret")
+_ex41 = os.path.join(_sd39, "reg-exists")
+open(_ex41 + ".enc", "wb").write(b"KEEP")
+_rc, _txt, _rctx = _run_reg41([_pk41], _ex41, _done41)
+check("register：輸出檔已經存在 → 開瀏覽器之前就結束、不覆寫（那可能是正在用的金鑰）",
+      str(_rc).startswith("exit:") and "已經存在" in _rc and not _rctx.launched and open(_ex41 + ".enc", "rb").read() == b"KEEP"
+      and not os.path.exists(_ex41 + ".key"))
+_rc, _txt, _rctx = _run_reg41([_pk41], os.path.join(_sd39, "no-such-dir", "x"), _done41)
+check("register：輸出資料夾不存在／不能寫 → 開瀏覽器之前就結束（私鑰只在瀏覽器記憶體裡，關掉才發現寫不進去就沒了）",
+      str(_rc).startswith("exit:") and "輸出資料夾" in _rc and not _rctx.launched)
+_out41b = os.path.join(_sd39, "reg-out-none")
+_rc, _txt, _rctx = _run_reg41([{"credentialId": "OLD", "isResidentCredential": False, "privateKey": "x"}], _out41b, _done41)
+check("register：視窗裡沒有新註冊的金鑰（精靈沒做完或被政策拒絕）→ 結束並說明，一個檔都不寫",
+      str(_rc).startswith("exit:") and "沒有" in _rc and not os.path.exists(_out41b + ".enc") and not os.path.exists(_out41b + ".key"))
+
 
 import shutil as _sh39; _sh39.rmtree(_sd39, ignore_errors=True)
 _arg._TG = None

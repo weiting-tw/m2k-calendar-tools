@@ -11,6 +11,8 @@ def atomic_write_backup(path: str, data: bytes, mode: int = 0o600) -> None:
     try:
         with os.fdopen(fd, "wb") as f:
             f.write(data)
+            f.flush()
+            os.fsync(f.fileno())          # 斷電時別留下半個檔：passkey 模式的封存檔是唯一一份私鑰
         if os.path.exists(path):
             shutil.copy2(path, path + ".prev")
         os.replace(tmp, path)
