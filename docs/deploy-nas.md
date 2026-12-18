@@ -187,7 +187,7 @@ docker run -d --name m2k-gate-renew \
 與密碼對不對無關。1.27.0 起 sidecar 的瀏覽器不對頁面提供 WebAuthn，Entra 就退回一般的「Enter password」頁
 （容器實測：送出信箱後 `input[name=passwd]` 出現）。這只影響 sidecar 內的瀏覽器，不影響你自己的帳號與其他裝置。
 
-#### 失敗保護（三種模式共通）
+#### 失敗保護（四種模式共通）
 
 自動登入失敗時最怕的是無限重試：密碼被改掉卻沒人發現，每個檢查週期都用舊密碼登入，會觸發帳號鎖定與風險登入。
 所以：
@@ -198,12 +198,64 @@ docker run -d --name m2k-gate-renew \
   上限與冷卻失效。失敗紀錄寫不進去就不登入（`reason=state_unwritable`）；紀錄檔內容壞掉視為已暫停。
 - 偵測到密碼錯誤（`stage=login reason=wrong_password`）一次就暫停，不等第 3 次。這個判斷依登入頁的錯誤訊息元素，
   尚未在實機驗證過；抓不到時 totp 會以 `stage=mfa reason=timeout`、approval／passwordless 會以
-  `stage=mfa reason=no_number_shown` 或 `approval_timeout` 等一般失敗計次，同樣最多 3 次。
+  `stage=mfa reason=no_number_shown` 或 `approval_timeout` 等一般失敗計次，同樣最多 3 次；passkey 模式若 Entra 不接受金鑰
+  （金鑰被刪、停用，或畫面流程跟預期不同）會以 `stage=login reason=passkey_not_accepted` 失敗並照一般失敗計次（passkey 模式從不填密碼，
+  重試不會鎖帳號，所以不像 `wrong_password` 一次就暫停）。
 - 失敗後至少隔 12 小時才再試（`reason=retry_wait`），不論檢查間隔設多短。
 - **網路類失敗不計次**：還沒走到送出帳密就失敗的（連不上 SSO、頁面載入逾時，`stage=login` 的 `TimeoutError`／`Error`），
   下個檢查週期（預設 6 小時）再試，不用等 12 小時、也不會讓 totp 部署因為一次斷網就永久暫停。
 - 這是對 totp 模式**新增**的行為（1.26.0 是無限重試）：連續 3 次帳密或 MFA 類失敗後會停下來，要自己處理。
 - 有設 Telegram 時，失敗、暫停、成功都會傳通知（只含 stage／reason，不含任何機密）。
+
+### 軟體通行金鑰（passkey）模式：不要密碼、不用手機核准
+
+`M2K_RENEW_MODE=passkey`：封存檔放的是帳號與**一把軟體通行金鑰**，不放密碼、不放 TOTP 金鑰。通行金鑰是一組金鑰對，
+Entra 只存公鑰；sidecar 的 Chromium 用 DevTools 的虛擬 authenticator（`WebAuthn.addVirtualAuthenticator`）載入同一把私鑰，
+由它簽署 Entra 的挑戰，所以登入全程無人：不輸入密碼（密碼定期到期、換新密碼時不必重新封存）、手機不會跳核准、不需要
+Telegram 也不限制時段。適合帳號可以登記通行金鑰、但手機登入（無密碼）走不通的情形。
+
+```
+# 1. 在你自己的電腦上註冊並封存（會開一個瀏覽器視窗，掛著虛擬 authenticator）
+python3 scripts/register_gate_passkey.py --out /path/to/local/renew-passkey
+#    在視窗裡登入 → 安全性資訊 → 新增登入方法 → 通行金鑰（選「臉部、指紋、PIN 或安全性金鑰」那一項）→ 完成後回終端機按 Enter
+#    產生 renew-passkey.enc（密文）與 renew-passkey.key（解密金鑰），兩個分開存放，權限 600
+
+# 2. 把 renew-passkey.enc 放進 sidecar 專屬 volume（檔名要對上 M2K_SECRET_FILE，預設 /secret/renew.enc，
+#    擁有者為容器使用者 UID 10001、權限 600，因為登入後會把前進的簽章計數封回這個檔）；
+#    解密金鑰放進一個 600 權限的 env 檔（不要直接寫在指令列，會留在 shell history 與 docker inspect）：
+#    執行下一行後貼上「M2K_RENEW_KEY=<renew-passkey.key 的內容>」、換行、按 Ctrl-D
+( umask 077; cat > renew.env )
+
+# 3. 先試一次但不寫通行證（真的登入一次）。先做這一步、再起常駐容器：兩個同時登入時，後來的那個會拿不到鎖（reason=busy）
+docker run --rm --env-file renew.env \
+  -e M2K_MAIL_HOST=<webmail 主機> -e M2K_RENEW_MODE=passkey \
+  -v m2k-renew-secret:/secret -v m2k-data:/data \
+  a26007565/m2k-gate-renew:latest --dry-run
+
+# 4. 成功後再起常駐容器，用完就刪掉 env 檔
+docker run -d --name m2k-gate-renew --restart unless-stopped --env-file renew.env \
+  -e M2K_MAIL_HOST=<webmail 主機> -e M2K_RENEW_MODE=passkey \
+  -v m2k-renew-secret:/secret -v m2k-data:/data \
+  a26007565/m2k-gate-renew:latest
+rm renew.env
+```
+
+行為與限制：
+
+- **簽章計數會前進**：每次登入，金鑰裡的簽章計數都會增加（一次登入可能不只加 1）。sidecar 登入結束時把新的計數封回 `renew.enc`（先寫備份、讀回
+  核對、對不上就還原，寫入前先 fsync）；寫不進去只記警告（`stage=reseal`，有設 Telegram 也會通知），登入照算成功。
+  Entra 是否要求計數遞增**沒有實測**，這是保險做法；因此**不要保留舊的 `.enc` 副本**，那是過期的計數，也不要在登入進行中
+  （約 10 秒）停掉容器，否則這一次前進的計數不會封回去。註冊完部署好之後，本機的 `renew-passkey.*` 請刪除或移進密碼管理器。
+- 同一時間只有一份登入能跑（鎖檔 `/secret/renew.enc.lock`）；拿不到鎖會是 `stage=secret reason=busy`，不計入連續失敗。
+- **誰拿到封存檔加解密金鑰，就等於拿到一個完整、獨立的 Entra 登入方式**（不只閘門通行證，也不需要你的密碼與手機），
+  風險比 totp 模式更大。所以 `M2K_RENEW_KEY` 只給 sidecar 容器、`.enc` 只放專屬 volume，不進 `/data`、不進映像、不進版本控制。
+- **撤銷**：到 Microsoft「安全性資訊」頁刪掉那把通行金鑰，之後用它的登入就會失敗（sidecar 通常以 `passkey_not_accepted` 失敗，
+  連續 3 次後暫停；畫面不同時也可能是 `passkey_timeout`）。**已經發出的閘門通行證不會因此失效**，要等它自己到期；
+  要立刻讓它失效得另外處理（例如撤銷該帳號的登入工作階段）。
+- 帳號若有其他登入方式（密碼、Authenticator），不受影響；組織若禁止新增或限制通行金鑰類型（例如只允許特定硬體），註冊
+  那一步就會失敗，這時請改用 totp 或 approval 模式。
+- 不傳預告、不限制時段，預設提早 24 小時開始換；Telegram 選填，設了只用來通知成功／失敗／暫停。
+- 登入結果（`m2k-auto-renew-ok`）與失敗保護（暫停、冷卻、`--reset-failures`）跟其他模式相同。
 
 ### 改用 Telegram 數字核准（不存 TOTP 金鑰）
 
@@ -211,6 +263,11 @@ docker run -d --name m2k-gate-renew \
 sidecar 把畫面上的數字、哪個服務在要求登入、通行證何時到期，用 Telegram 傳給你，你看過內容後在手機
 Authenticator 輸入該數字。核准的是 Entra 自己的授權，Telegram 只負責「告訴你是誰在要」，sidecar 只對 Telegram
 **出站**（Bot 發訊息），不接收任何指令。
+
+**已知限制（程式面確定、容器內尚未重現）**：approval 只會等數字出現，不會代為選擇驗證方式。若送出密碼後 Entra 先出現
+「驗證身分識別」的方式選單（列出通行金鑰、Authenticator 通知、驗證碼等；在有 WebAuthn 的桌面瀏覽器實際看過），數字要點了
+Authenticator 通知才會出現，approval 會一直等不到而以 `stage=mfa reason=no_number_shown` 失敗。帳號有這個選單時請改用 passkey 模式
+（或先用 `--dry-run` 確認你的帳號走得通）。
 
 因為要有人在場，approval 模式多了這些行為：
 

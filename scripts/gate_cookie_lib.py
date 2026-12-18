@@ -11,6 +11,19 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 UA = "Mozilla/5.0 (m2k-calendar)"
 REMOTE_PATH = "/data/gate-cookie"
 
+# 軟體通行金鑰用的虛擬 authenticator（Chrome DevTools Protocol 的 WebAuthn 網域）：註冊（register_gate_passkey.py）
+# 與無人值守登入（auto_renew_gate_cookie.py 的 passkey 模式）要用同一組設定，金鑰才會在兩邊都被接受。
+# 它像一把會自動回應的隨身金鑰：能存可探索憑證、回報「使用者已驗證」，並自動模擬使用者在場。
+VIRTUAL_AUTHENTICATOR = {
+    "protocol": "ctap2",
+    "ctap2Version": "ctap2_1",
+    "transport": "internal",
+    "hasResidentKey": True,
+    "hasUserVerification": True,
+    "isUserVerified": True,
+    "automaticPresenceSimulation": True,
+}
+
 
 def host_matches(domain, host):
     """cookie 的 domain（可能帶前導點）是否涵蓋 host。"""

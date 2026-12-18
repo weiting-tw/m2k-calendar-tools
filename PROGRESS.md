@@ -1,6 +1,27 @@
 # m2k 行事曆工具組 — 進度與待辦
 
-最後更新：2026-09-21（使用者腳本合併 + 他人行事曆走排程端點）
+最後更新：2026-12-19（重拿 sidecar 新增軟體通行金鑰模式）
+
+## 2026-12-19 重拿 sidecar 新增軟體通行金鑰（passkey）模式
+- 版號 1.28.0。主服務程式沒變（`src/` 只有版號）；CI 會一併發佈 sidecar 新版。
+- 起因：approval 的 `--dry-run` 在容器裡以 `no_number_shown` 失敗；在有 WebAuthn 的桌面瀏覽器看到，送出密碼後 Entra 會先出現
+  「驗證身分識別」方式選單，數字要點了 Authenticator 通知才出現，而 approval 不會點（程式面確定；容器內尚未重現，也沒排除
+  封存的密碼不對）。再加上帳號的密碼定期到期、每次換密碼都得重封，所以另做不依賴密碼的 passkey 模式。無密碼模式在該帳號實測
+  走不通（登入頁只有通行金鑰與密碼）。
+- `M2K_RENEW_MODE=passkey`：封存檔放 `{email, passkey}`，沒有密碼與 TOTP 金鑰。`scripts/register_gate_passkey.py` 在本機開
+  Chromium、掛 CDP 虛擬 authenticator，使用者在安全性資訊頁新增通行金鑰後匯出（`WebAuthn.getCredentials`）並加密封存；sidecar
+  登入時用 `WebAuthn.addCredential` 載入同一把金鑰，由它簽署 Entra 的挑戰，全程無人、不用手機核准。虛擬 authenticator 的設定放在
+  `gate_cookie_lib.VIRTUAL_AUTHENTICATOR`，註冊與登入共用。
+- 簽章計數每次登入前進，登入結束時封回封存檔（備份→讀回核對→對不上還原；寫不進去只記警告）。`passkey_not_accepted`（登入頁連續
+  5 次輪詢仍要密碼）照一般失敗計次（我們從不填密碼，重試不會鎖帳號；不像 `wrong_password` 一次就暫停）。`_wait_passkey` 對換頁
+  當下的暫時性例外容忍連續 8 次。整個「讀封存檔→登入→封回計數」用 `<封存檔>.lock`（flock）同一時間只讓一份在跑，拿不到鎖
+  回 `secret/busy`（不計次）；封存檔寫入加 fsync；收尾階段的失敗都留一行 `stage=reseal` 警告，封回失敗時有 Telegram 就通知。
+- passkey 模式不傳預告、不限時段、預設提早 24 小時；Telegram 選填。其他模式不受影響（不隱藏 WebAuthn 的邏輯只在 passkey 模式關掉）。
+- 實機：本機無頭瀏覽器、以及用 `docker/renew/Dockerfile` 在本機建的映像（arm64、本機出口 IP）都用封存的金鑰登入成功
+  （約 5～9 秒、沒有密碼與手機核准），簽章計數前進並封回，用封回後的檔案連續再登入也被接受（一次登入計數可能加不只 1）。
+  **尚未驗證**：從 NAS 出口 IP／amd64 或 arm 硬體登入（Entra 風險偵測與較慢的機器，`passkey_not_accepted` 的 5 秒門檻）、
+  長時間後的行為、`_wait_approval` 仍有同樣的暫時性例外問題（沒動）。
+- 測試：section 39 擴充（假 CDP、假頁面、`attempt`／`main`／註冊腳本），對 18 個行為做 mutation 檢查全部轉紅。
 
 ## 2026-12-15 重拿 sidecar 新增數字核准與無密碼模式，並加上失敗保護
 - 版號 1.27.0。主服務程式沒變（`src/` 只有版號）；CI 會一併發佈 sidecar 新版。
