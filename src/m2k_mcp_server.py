@@ -770,8 +770,6 @@ def respond_event(uid: str, response: str, notify: bool = False,
     return out
 
 
-# 聯絡人快取：掃一年行事曆要幾秒，依使用者（帳號＋密碼指紋，見 _user_key）快取 15 分鐘
-_CONTACTS_CACHE: dict[tuple, tuple[float, dict]] = {}
 _CONTACTS_TTL = 900
 _CACHE_MAX_USERS = 300       # 快取淘汰：先清過期，仍超過就淘汰最舊（防長期記憶體累積）
 # tool 現在跑在 worker thread（見 _offload），快取成了共享可變狀態。
@@ -797,23 +795,40 @@ def _cache_put(cache: dict, key, value) -> None:
                 del cache[k]
         cache[key] = (now, value)
 
+
+class _UserCache(dict):
+    """依使用者快取一份資料 15 分鐘（_CONTACTS_TTL）。key 一律由這裡用 _user_key(auth) 算
+    （帳號＋密碼指紋），呼叫端沒辦法自己挑 key：以前每個快取各自寫 key，曾經只用帳號當 key。
+    沒命中就呼叫 load() 取資料並存起來；load() 丟例外時不存，例外照常往外丟。
+    繼承 dict：測試照舊用 .clear()／.copy()／.update()。"""
+
+    def get_or_load(self, auth, load):
+        key = _user_key(auth)
+        hit = self.get(key)
+        if hit and time.time() - hit[0] < _CONTACTS_TTL:
+            return hit[1]
+        value = load()
+        _cache_put(self, key, value)
+        return value
+
+
+# 聯絡人快取：掃一年行事曆要幾秒
+_CONTACTS_CACHE = _UserCache()
+
 # 信件往來聯絡人池：一次抓最近信件的 header 建池、依使用者快取
 #（Mail2000 IMAP SEARCH 無索引，不能按查詢即時搜，見 imap_recent_contacts）
-_MAIL_CACHE: dict[tuple, tuple[float, dict]] = {}
+_MAIL_CACHE = _UserCache()
 
 
 def _mail_contacts(auth) -> dict:
     """用使用者自己的憑證抓自己信箱的最近聯絡人池。
     共用部署天生每人隔離、零設定；失敗（IMAP 關閉等）回空 dict。"""
-    hit = _MAIL_CACHE.get(_user_key(auth))
-    if hit and time.time() - hit[0] < _CONTACTS_TTL:
-        return hit[1]
-    try:
-        found = m2kcal.imap_recent_contacts(auth[1], auth[2])
-    except Exception:
-        found = {}
-    _cache_put(_MAIL_CACHE, _user_key(auth), found)
-    return found
+    def load():
+        try:
+            return m2kcal.imap_recent_contacts(auth[1], auth[2])
+        except Exception:
+            return {}
+    return _MAIL_CACHE.get_or_load(auth, load)
 
 # （選配）靜態公司通訊錄檔：M2K_DIRECTORY_FILE 指向 webmail 匯出的
 # CSV/vCard。共用部署免 cookie 即可全公司搜尋；人員異動時重新匯出覆蓋即可。
@@ -846,13 +861,7 @@ def find_person(names: list[str], ctx: Context = None) -> str:
     names 可一次查多個名字。"""
     try:
         auth = _auth(ctx) or m2kcal.creds()
-        key = _user_key(auth)
-        hit = _CONTACTS_CACHE.get(key)
-        if hit and time.time() - hit[0] < _CONTACTS_TTL:
-            contacts = hit[1]
-        else:
-            contacts = m2kcal.collect_contacts(_cal(auth))
-            _cache_put(_CONTACTS_CACHE, key, contacts)
+        contacts = _CONTACTS_CACHE.get_or_load(auth, lambda: m2kcal.collect_contacts(_cal(auth)))
     except m2kcal.M2KError as err:
         return f"錯誤：{err}"
     dircon = _directory_contacts()
@@ -896,8 +905,8 @@ def find_person(names: list[str], ctx: Context = None) -> str:
     return "\n".join(lines)
 
 
-_GROUPS_CACHE: dict[tuple, tuple[float, list]] = {}
-_DIRGROUPS_CACHE: dict[tuple, tuple[float, list]] = {}
+_GROUPS_CACHE = _UserCache()
+_DIRGROUPS_CACHE = _UserCache()
 
 
 def _group_mailbox_paths(auth) -> dict:
@@ -983,13 +992,7 @@ def _vet_note(auth, attendees, gate="") -> tuple[list[str], list[str]]:
 
 def _dir_groups(auth):
     """公司通訊錄部門群組（CardDAV，app-password），依使用者快取。"""
-    key = _user_key(auth)
-    hit = _DIRGROUPS_CACHE.get(key)
-    if hit and time.time() - hit[0] < _CONTACTS_TTL:
-        return hit[1]
-    groups = m2kcal.list_directory_groups(auth)
-    _cache_put(_DIRGROUPS_CACHE, key, groups)
-    return groups
+    return _DIRGROUPS_CACHE.get_or_load(auth, lambda: m2kcal.list_directory_groups(auth))
 
 
 def find_group(name: str, recursive: bool = True, ctx: Context = None) -> str:
@@ -1078,13 +1081,7 @@ def find_group(name: str, recursive: bool = True, ctx: Context = None) -> str:
 
     # 2) 退回：你參與過的定期會議湊名單
     try:
-        key = _user_key(auth)
-        hit = _GROUPS_CACHE.get(key)
-        if hit and time.time() - hit[0] < _CONTACTS_TTL:
-            groups = hit[1]
-        else:
-            groups = m2kcal.collect_meeting_groups(_cal(auth))
-            _cache_put(_GROUPS_CACHE, key, groups)
+        groups = _GROUPS_CACHE.get_or_load(auth, lambda: m2kcal.collect_meeting_groups(_cal(auth)))
     except m2kcal.M2KError as err:
         return f"錯誤：{err}"
     # 通訊錄查詢若是「出錯」而非「查無」，把原因附上供除錯（權限/未設定/網路）
@@ -1112,13 +1109,7 @@ def _resolve_person(auth, name):
     name = (name or "").strip()
     if "@" in name:
         return name.lower(), None
-    key = _user_key(auth)
-    hit = _CONTACTS_CACHE.get(key)
-    if hit and time.time() - hit[0] < _CONTACTS_TTL:
-        contacts = hit[1]
-    else:
-        contacts = m2kcal.collect_contacts(_cal(auth))
-        _cache_put(_CONTACTS_CACHE, key, contacts)
+    contacts = _CONTACTS_CACHE.get_or_load(auth, lambda: m2kcal.collect_contacts(_cal(auth)))
     merged = {}
     for src in (_directory_contacts(), contacts, _mail_contacts(auth)):
         for _s, email, rec in m2kcal.match_contacts(src, name):
