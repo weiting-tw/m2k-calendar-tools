@@ -20,6 +20,13 @@ def check(name, cond):
     assert cond, name
 
 
+# 測試用的假密碼一律用這個常數，不要另寫一組「看起來像真的」字串（例如幾個英文字用 - 串起來）：
+# 這個 repo 是公開的，GitGuardian 會把像密碼的字面值當成外洩（PR #38 被標過一次）。
+# 用運算式產生、不是字面值，掃描器就不會把它當密碼；12 個字元也夠長，
+# 「密文裡找不到明文」這類檢查不會碰巧命中。
+FAKE_PW = "x" * 12
+
+
 def unfold(s):
     """RFC 5545 折行還原（收端視角），讓子字串檢查不被折行切斷。"""
     return s.replace("\r\n ", "")
@@ -3654,9 +3661,9 @@ check("totp.totp：換一個 30 秒窗（at=89 仍是 counter=2，at=90 進 coun
 _seal = _load33("secret_seal")
 _k1, _k2 = _seal.generate_key(), _seal.generate_key()
 check("secret_seal：每次 generate_key 都不同、長度 32 bytes", _k1 != _k2 and len(_k1) == 32)
-_payload = {"email": "a@b.test", "password": "hunter2", "totp_secret": "JBSWY3DPEHPK3PXP"}
+_payload = {"email": "a@b.test", "password": FAKE_PW, "totp_secret": "JBSWY3DPEHPK3PXP"}
 _blob = _seal.seal(_k1, _payload)
-check("secret_seal：seal 的密文不包含明文密碼或金鑰字串", b"hunter2" not in _blob and b"JBSWY3DPEHPK3PXP" not in _blob)
+check("secret_seal：seal 的密文不包含明文密碼或金鑰字串", FAKE_PW.encode() not in _blob and b"JBSWY3DPEHPK3PXP" not in _blob)
 check("secret_seal：unseal 用對的金鑰解回同樣內容", _seal.unseal(_k1, _blob) == _payload)
 _bad_key = None
 try: _seal.unseal(_k2, _blob)
@@ -3694,7 +3701,7 @@ _arg = _load33("auto_renew_gate_cookie")
 _rk36 = _seal.generate_key()
 _sd36 = _tf35.mkdtemp()
 _sf36 = os.path.join(_sd36, "renew.enc")
-open(_sf36, "wb").write(_seal.seal(_rk36, {"email": "a@x.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"}))
+open(_sf36, "wb").write(_seal.seal(_rk36, {"email": "a@x.test", "password": FAKE_PW, "totp_secret": "JBSWY3DPEHPK3PXP"}))
 _gf36 = os.path.join(_sd36, "gate-cookie")
 
 def _run36(login_fn, gate_status_fn, dry_run=False, secret_path=_sf36, key=_rk36, gate_path=_gf36):
@@ -3906,7 +3913,7 @@ _ef37a = os.path.join(_sd37a, "renew-expiry")
 _gf37a = os.path.join(_sd37a, "gate-cookie")
 _sec37a = os.path.join(_sd37a, "renew.enc")
 _rk37a = _seal.generate_key()
-open(_sec37a, "wb").write(_seal.seal(_rk37a, {"email": "a@example.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"}))
+open(_sec37a, "wb").write(_seal.seal(_rk37a, {"email": "a@example.test", "password": FAKE_PW, "totp_secret": "JBSWY3DPEHPK3PXP"}))
 
 
 def _run_attempt37(login_fn, gs_fn, **kw):
@@ -3954,7 +3961,7 @@ _arg.gate_status = _sv_gs37
 _ef38 = os.path.join(_sd38, "renew-expiry")
 _sec38 = os.path.join(_sd38, "renew.enc")
 _rk38 = _seal.generate_key()
-open(_sec38, "wb").write(_seal.seal(_rk38, {"email": "a@example.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"}))
+open(_sec38, "wb").write(_seal.seal(_rk38, {"email": "a@example.test", "password": FAKE_PW, "totp_secret": "JBSWY3DPEHPK3PXP"}))
 
 
 def _run_attempt38(login_fn, gs_fn, **kw):
@@ -4313,7 +4320,7 @@ def _seal39(cred):
     open(_sec39, "wb").write(_seal.seal(_rk39, cred))
 
 
-_seal39({"email": "a@example.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"})
+_seal39({"email": "a@example.test", "password": FAKE_PW, "totp_secret": "JBSWY3DPEHPK3PXP"})
 
 
 def _run_attempt39(login_fn, mode="approval", notify_ok=True, **kw):
@@ -4361,7 +4368,7 @@ check("attempt（approval）：數字傳不出去 → 登入立刻失敗（reaso
 
 _ok, _log39, _sent = _run_attempt39(_login_ok39, mode="totp")
 check("attempt（totp）：把封存檔裡的 TOTP 金鑰帶進去，不傳 on_number", _ok is True and _cap39["totp"] == "JBSWY3DPEHPK3PXP" and _cap39["k"]["on_number"] is None)
-_seal39({"email": "a@example.test", "password": "p"})
+_seal39({"email": "a@example.test", "password": FAKE_PW})
 _called39 = []
 _ok, _log39, _sent = _run_attempt39(lambda *a, **k: _called39.append(1), mode="totp")
 check("attempt（totp）：封存檔沒有 TOTP 金鑰 → False（reason=no_totp_secret），完全不登入",
@@ -4776,7 +4783,7 @@ _arg._write_fails = _sv_wf39
 check("main --reset-failures：寫不進去 → 回 1 並說沒有清除（不要假裝已經解除暫停）", _r["rc"] == 1 and "沒有清除" in _r["out"])
 
 # attempt()：函式庫丟出參數不是兩個字串的 RuntimeError 時不能崩，也不能把內容帶進日誌
-_seal39({"email": "a@example.test", "password": "p"})      # 前面為了測 no_password 把封存檔換成沒密碼的版本，這裡換回完整的
+_seal39({"email": "a@example.test", "password": FAKE_PW})      # 前面為了測 no_password 把封存檔換成沒密碼的版本，這裡換回完整的
 for _exc39 in (RuntimeError(), RuntimeError("Event loop is closed https://x/?t=SECRET-TOKEN"), RuntimeError(1, 2)):
     _ok, _log39, _sent = _run_attempt39(lambda *a, _e=_exc39, **k: (_ for _ in ()).throw(_e))
     check(f"attempt：登入丟出 RuntimeError{_exc39.args!r:.40} → False，日誌與通知只有例外型別（stage=login reason=RuntimeError），沒有內容",
@@ -4807,11 +4814,11 @@ def _run_seal39(answers, confirm="y", out="seal39"):
     return rc, asked, prefix
 
 
-_rc, _asked, _pre = _run_seal39(["newpw", ""])
+_rc, _asked, _pre = _run_seal39([FAKE_PW, ""])
 _payload = _seal.unseal(_seal.key_from_text(open(_pre + ".key").read()), open(_pre + ".enc", "rb").read())
 check("seal_renew_secret：TOTP 金鑰留空 → 只封存帳號與密碼（不含 totp_secret），也不問驗證碼比對",
-      _rc == 0 and _payload == {"email": "a@example.test", "password": "newpw"} and _asked == [])
-_rc, _asked, _pre = _run_seal39(["newpw", "JBSWY3DPEHPK3PXP"], out="seal39b")
+      _rc == 0 and _payload == {"email": "a@example.test", "password": FAKE_PW} and _asked == [])
+_rc, _asked, _pre = _run_seal39([FAKE_PW, "JBSWY3DPEHPK3PXP"], out="seal39b")
 _payload = _seal.unseal(_seal.key_from_text(open(_pre + ".key").read()), open(_pre + ".enc", "rb").read())
 check("seal_renew_secret：有填 TOTP 金鑰 → 照舊封存（要比對驗證碼）", _rc == 0 and _payload.get("totp_secret") == "JBSWY3DPEHPK3PXP" and len(_asked) == 1)
 _rc, _asked, _pre = _run_seal39(["", ""], out="seal39c")
@@ -4962,7 +4969,7 @@ def _run_attempt41(login_fn, secret_path=None, **kw):
     return ok, buf.getvalue(), sent
 
 
-_seal41({**_pkdict41, "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"})
+_seal41({**_pkdict41, "password": FAKE_PW, "totp_secret": "JBSWY3DPEHPK3PXP"})
 _ok, _log41, _sent41 = _run_attempt41(_login_pk41)
 check("attempt（passkey）：帶封存的金鑰登入；密碼與 TOTP 金鑰（就算封存檔裡有）都不交給登入；不傳數字、不傳預告",
       _ok is True and _cap41["email"] == "pk@example.test" and _cap41["pw"] == "" and _cap41["totp"] is None
@@ -5041,7 +5048,7 @@ for _f41 in (_sec41 + ".prev", _sec41 + ".new"):
     if os.path.exists(_f41):
         os.remove(_f41)
 
-_seal41({"email": "pk@example.test", "password": "p"})
+_seal41({"email": "pk@example.test", "password": FAKE_PW})
 _called41 = []
 _ok, _log41, _sent41 = _run_attempt41(lambda *a, **k: _called41.append(1))
 check("attempt（passkey）：封存檔沒有 passkey → False（reason=no_passkey），完全不登入",
@@ -5081,7 +5088,7 @@ finally:
     _arg._lock_secret = _sv41o
 check("attempt（passkey）：鎖檔開不了（/secret 唯讀）→ False（secret／PermissionError），不登入（封不回計數就別登入）",
       _ok is False and _called41 == [] and _arg._last_failure == ("secret", "PermissionError"))
-_seal39({"email": "a@example.test", "password": "p", "totp_secret": "JBSWY3DPEHPK3PXP"})
+_seal39({"email": "a@example.test", "password": FAKE_PW, "totp_secret": "JBSWY3DPEHPK3PXP"})
 _fd4 = _arg._lock_secret(_sec39)
 _ok, _log41, _sent41 = _run_attempt39(_login_ok39, mode="approval")
 os.close(_fd4)
