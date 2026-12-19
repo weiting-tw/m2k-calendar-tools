@@ -38,7 +38,9 @@ RUN (apt-get purge -y --allow-remove-essential perl-base 2>/dev/null \
 # 非 root 執行；OAuth 執行期檔案（金鑰、client 註冊）collect 在 /data
 RUN useradd -r -u 10001 m2k && mkdir /data && chown m2k /data
 USER m2k
+# 行程時間一律以台北為準（naive 時間會被 caldav 當系統時區換算；程式入口也會補，這裡讓日誌時間一致）
 ENV M2K_BRIDGE_KEY_FILE=/data/bridge-key \
+    TZ=Asia/Taipei \
     M2K_OAUTH_CLIENTS=/data/oauth-clients.json \
     M2K_AUTH_LOG=/data/auth.log
 
