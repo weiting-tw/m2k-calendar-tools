@@ -11,7 +11,6 @@ import os
 import re
 import sys
 import traceback
-import uuid
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 import m2kcal

@@ -7,11 +7,11 @@ holds only what an agent needs.
 ## Starting the environment
 
 ```sh
-python3 tests/check_no_org_info.py && npm test && python3 tests/test_m2k.py && python3 tests/smoke_mcp.py
+python3 tests/check_no_org_info.py && ruff check . && npm test && python3 tests/test_m2k.py && python3 tests/test_oauth.py && python3 tests/smoke_mcp.py
 ```
 
 <!-- drift:forge github -->
-<!-- drift:entrypoint-cmd python3 tests/check_no_org_info.py && npm test && python3 tests/test_m2k.py && python3 tests/smoke_mcp.py -->
+<!-- drift:entrypoint-cmd python3 tests/check_no_org_info.py && ruff check . && npm test && python3 tests/test_m2k.py && python3 tests/test_oauth.py && python3 tests/smoke_mcp.py -->
 
 It never prompts. A step needing a human aborts non-zero naming the
 prerequisite — see Human prerequisites below.
@@ -29,14 +29,25 @@ and which command lists them.
 
 | What | Command |
 | --- | --- |
-| The gate: what CI runs, minus installing dependencies | the command above |
+| The gate: what CI's `test` job runs, minus installing dependencies | the command above |
 | The company-information scan alone (the pre-commit hook runs it too) | `python3 tests/check_no_org_info.py` |
 | Userscript tests (jsdom) | `npm test` |
+| Lint (ruff, only the rules in `ruff.toml`: undefined names, unused imports, syntax errors) | `ruff check .` |
 | Python unit tests: the one big file, about 900 checks | `python3 tests/test_m2k.py` |
+| OAuth bridge unit tests | `python3 tests/test_oauth.py` |
+| Calendar app: type check, rebuild, and `dist/` must match what is committed | `cd apps/calendar && npm ci && npm run check && npm run build && git diff --exit-code -- dist` |
 | Server transport and auth flows | `python3 tests/smoke_mcp.py` |
 
 The scan stays first: committed text is public, and a hit costs more the later it is found. CI runs one more
 step after these, which expects `python3 src/healthcheck.py` to fail while no server is running.
+
+CI lives in `.github/workflows/ci.yml` and runs on every pull request; `docker.yml` calls the same file before
+publishing. Beyond the gate, on a pull request it also checks the calendar app (row above), builds both images for
+amd64 without pushing, and checks `src/_version.py` (it warns when files that ship in an image changed but the
+version did not, and fails when the new version already exists on Docker Hub or goes backwards).
+
+`tests/test_m2k.py` and `tests/test_oauth.py` import `tests/_offline.py` first: any connection to a non-loopback
+host fails the whole run, so a missing stub cannot quietly send fake credentials to the real webmail.
 
 A test that claims to guard a behaviour is not finished until the behaviour has been broken once and the
 test went red; then restore it. A green suite only proves nothing broke, not that the test can see the thing.
@@ -49,8 +60,8 @@ why in the request, so the gap is on the record rather than in the suite.
 
 Run once, by a person. The start command fails until they are done.
 
-- [ ] Python 3.12 or newer (CI runs 3.12), in a virtualenv with `python3 -m pip install -r requirements.txt`;
-      the gate fails at import time without it
+- [ ] Python 3.12 or newer (CI runs 3.12), in a virtualenv with `python3 -m pip install -r requirements-dev.txt`
+      (the image's `requirements.txt` plus ruff); the gate fails at import time without it
 - [ ] Node 22 and `npm ci` at the repo root
 - [ ] `git config core.hooksPath .githooks`, once per clone, so the scan runs before every commit
 
@@ -104,4 +115,7 @@ rather than recording it here as one this repo cannot run.
 <!-- drift:file tests/check_no_org_info.py -->
 <!-- drift:file tests/calendar.test.mjs -->
 <!-- drift:file requirements.txt -->
+<!-- drift:file requirements-dev.txt -->
+<!-- drift:file tests/test_oauth.py -->
+<!-- drift:file tests/_offline.py -->
 <!-- drift:file .githooks/pre-commit -->

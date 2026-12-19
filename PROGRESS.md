@@ -2,6 +2,14 @@
 
 最後更新：2026-12-19（重拿 sidecar 新增軟體通行金鑰模式）
 
+## 2026-12-19 CI 改在每個 PR 上跑
+- 新增 `.github/workflows/ci.yml`：PR（含 dependabot）都會跑測試；`docker.yml` 發佈前呼叫同一份，PR 綠燈就是發佈前那套。
+- 補上原本沒跑的：`tests/test_oauth.py`、ruff（只開 `ruff.toml` 列的規則）、行事曆 App 的 tsc 與重建後 `dist/` 一致性；
+  PR 上另外 build 兩個 image（只 amd64、不推送）並檢查版號（會進 image 的檔案有改但版號沒動時提醒，版號已在 Docker Hub 或倒退時擋下）。
+- 修正：`test_m2k.py` 的 find_free_slots「沒 Cookie」那段漏 stub 自動登入，每次跑測試都拿假帳密對公司 webmail 送登入請求。
+  加 `tests/_offline.py`，離線測試連到非本機位址就整支失敗。
+- 開發相依改裝 `requirements-dev.txt`（image 那份 `requirements.txt` 加 ruff）。
+
 ## 2026-12-19 重拿 sidecar 新增軟體通行金鑰（passkey）模式
 - 版號 1.28.0。主服務程式沒變（`src/` 只有版號）；CI 會一併發佈 sidecar 新版。
 - 起因：approval 的 `--dry-run` 在容器裡以 `no_number_shown` 失敗；在有 WebAuthn 的桌面瀏覽器看到，送出密碼後 Entra 會先出現

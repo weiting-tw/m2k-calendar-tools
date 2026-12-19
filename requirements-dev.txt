@@ -1,0 +1,3 @@
+# 開發與 CI 用：Docker image 只裝 requirements.txt，這份再加上檢查工具
+-r requirements.txt
+ruff==0.17.8
