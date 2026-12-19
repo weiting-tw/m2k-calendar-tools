@@ -2,6 +2,12 @@
 
 最後更新：2026-12-19（重拿 sidecar 新增軟體通行金鑰模式）
 
+## 2026-12-19 安全：來源 IP 只信自家代理、登入頁錯誤訊息跳脫
+- 新增 `M2K_TRUSTED_PROXY_HOPS`：設成反向代理層數後，`/login` 節流、fail2ban 日誌、401 日誌只取代理補上的那一格 IP；
+  沒設時沿用舊行為。取到的不是合法 IP 時一律改用連線來源，fail2ban 日誌也再過濾一次欄位。
+- `/login` 的錯誤訊息與 txn 一律 HTML 跳脫（訊息可能帶上游回來的內容）。測試在 `tests/test_oauth.py` 9b、9c。
+- 部署端待辦：NAS 的 m2k-calendar 加 `M2K_TRUSTED_PROXY_HOPS=1`（只有 Synology 反向代理一層時）。
+
 ## 2026-12-19 修正：容器裡查行程的時間區間晚 8 小時
 - 程式把 naive 時間當台北時間，但 caldav 把 naive 時間當系統時區換 UTC；主服務容器沒設 TZ（預設 UTC），
   查詢區間整個晚 8 小時，`now()`／`today()` 也差 8 小時。新增 `m2kcal.use_site_timezone()`，MCP server 與 CLI 入口先呼叫

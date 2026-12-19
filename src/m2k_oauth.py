@@ -25,6 +25,7 @@ import time
 from urllib.parse import urlencode, urlparse, urlunparse
 
 import anyio
+from html import escape as _esc
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from pydantic import AnyHttpUrl
 from starlette.requests import Request
@@ -41,6 +42,7 @@ from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
 
 import m2kcal
+from m2k_guard import client_ip, log_field
 from _version import __version__, SOURCE_URL
 
 SCOPE = "m2k"
@@ -211,10 +213,8 @@ class M2KOAuthProvider:
 
     @staticmethod
     def _client_ip(request: Request) -> str:
-        xff = request.headers.get("x-forwarded-for", "")
-        if xff:
-            return xff.split(",")[0].strip()
-        return request.client.host if request.client else "?"
+        return client_ip(request.headers.get("x-forwarded-for", ""),
+                         request.client.host if request.client else "?")
 
     def _throttled(self, ip: str) -> bool:
         now = time.time()
@@ -238,7 +238,7 @@ class M2KOAuthProvider:
                     pass
                 with open(path, "a") as f:
                     f.write(time.strftime("%Y-%m-%d %H:%M:%S")
-                            + f" m2k-login-fail ip={ip}\n")
+                            + f" m2k-login-fail ip={log_field(ip)}\n")
             except OSError as e:
                 if not getattr(self, "_authlog_warned", False):
                     self._authlog_warned = True
@@ -247,7 +247,9 @@ class M2KOAuthProvider:
                           file=sys.stderr)
 
     def _login_html(self, txn: str, error: str = "") -> str:
-        err = f'<p class="err">{error}</p>' if error else ""
+        # 錯誤訊息可能帶上游回來的內容（轉址路徑、例外文字），一律跳脫成純文字
+        err = f'<p class="err">{_esc(error)}</p>' if error else ""
+        txn = _esc(txn)
         howto = ('<p class="note">已登入的 webmail → F12 → Network → 任一請求 → Request Headers → '
                  '複製<b>整串</b> Cookie 的值（要含 _oauth2_proxy_0／_oauth2_proxy_1；key 不用，'
                  '伺服器會用應用程式專用密碼自己換）。</p>')

@@ -1,6 +1,8 @@
 """稽核日誌與憑證失效保護：同一組帳密被上游拒絕到門檻就先擋住，別再一直送錯誤密碼（避免來源 IP 被鎖）。"""
 
 import hashlib
+import ipaddress
+import os
 import re
 import sys
 import threading
@@ -18,6 +20,29 @@ def log_field(v, n: int = 100) -> str:
     """稽核日誌的欄位值：帳號（來自登入表單／token）與 IP（X-Forwarded-For）都是外部輸入，
     空白或換行會偽造出別的欄位，所以只留安全字元。"""
     return re.sub(r"[^\w.@+:\-]", "?", str(v))[:n]
+
+
+def client_ip(xff: str, peer: str) -> str:
+    """請求的真實來源 IP（/login 節流、fail2ban 日誌、401 日誌都用這個）。
+
+    X-Forwarded-For 是用戶端可以自己帶的標頭，只有我們自己的反向代理補上去的那幾格可信：
+    每層代理都把它看到的來源接在尾端，所以 M2K_TRUSTED_PROXY_HOPS=N 時取從右數第 N 格；
+    設成 0 就完全不看這個標頭。沒設時沿用舊行為取最左邊一格（用戶端能自己填，換一個值就能繞過
+    每個 IP 的節流），部署確定只有幾層代理後就該設。
+    取到的不是合法 IP（夾帶空白或文字）、或格數比代理層數少（多半整串是偽造的）時改用連線來源，
+    免得任意字串被當成 IP 寫進 fail2ban 日誌，害別人的 IP 被封。"""
+    parts = [p.strip() for p in (xff or "").split(",") if p.strip()]
+    hops = os.environ.get("M2K_TRUSTED_PROXY_HOPS", "").strip()
+    if not parts or hops == "0":
+        cand = ""
+    elif hops.isdigit():
+        cand = parts[-int(hops)] if len(parts) >= int(hops) else ""
+    else:
+        cand = parts[0]
+    try:
+        return str(ipaddress.ip_address(cand))
+    except ValueError:
+        return peer or "?"
 
 
 def audit(msg: str, key=None, every: int = 60) -> None:
