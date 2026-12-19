@@ -5374,4 +5374,45 @@ _main41 = _srv_src41.split('if __name__ == "__main__":', 1)[1]
 check("MCP server 入口先呼叫 use_site_timezone 才做別的事",
       _main41.lstrip().startswith("m2kcal.use_site_timezone()"))
 
+# 42) 依使用者快取（聯絡人、信件往來、部門群組）的 key 要含密碼指紋：HTTP 模式的帳密來自每個請求，
+#     伺服器自己不驗，快取命中又不連上游；只用帳號當 key 時，帳號對、密碼錯也會拿到別人的快取
+if srv:
+    _calls42 = []
+    _good42, _bad42 = FAKE_PW, FAKE_PW + "y"
+    _cur42 = [("url", "owner@example.com", _good42)]
+    _sv42 = (srv._auth, srv._cal, srv._directory_contacts, m2kcal.collect_contacts,
+             m2kcal.imap_recent_contacts, m2kcal.list_directory_groups)
+    srv._auth = lambda ctx: _cur42[0]
+    srv._cal = lambda auth: auth
+    srv._directory_contacts = lambda: {}
+    m2kcal.collect_contacts = lambda cal: _calls42.append(("cal", cal[2])) or (
+        {"colleague@example.com": {"name": "同事甲", "count": 3, "last": ""}} if cal[2] == _good42 else {})
+    m2kcal.imap_recent_contacts = lambda u, p: _calls42.append(("imap", p)) or {}
+    m2kcal.list_directory_groups = lambda auth: _calls42.append(("dir", auth[2])) or (
+        [{"name": "某部門", "path": "/x"}] if auth[2] == _good42 else [])
+    for _c42 in (srv._CONTACTS_CACHE, srv._MAIL_CACHE, srv._DIRGROUPS_CACHE):
+        _c42.clear()
+    try:
+        _r_owner42 = srv.find_person(["同事甲"])
+        _g_owner42 = srv._dir_groups(_cur42[0])
+        _cur42[0] = ("url", "owner@example.com", _bad42)
+        _r_other42 = srv.find_person(["同事甲"])
+        _g_other42 = srv._dir_groups(_cur42[0])
+        _cur42[0] = ("url", "owner@example.com", _good42)
+        _n42 = len(_calls42)
+        srv.find_person(["同事甲"])
+        srv._dir_groups(_cur42[0])
+        _same_hit42 = len(_calls42) == _n42
+    finally:
+        (srv._auth, srv._cal, srv._directory_contacts, m2kcal.collect_contacts,
+         m2kcal.imap_recent_contacts, m2kcal.list_directory_groups) = _sv42
+        for _c42 in (srv._CONTACTS_CACHE, srv._MAIL_CACHE, srv._DIRGROUPS_CACHE):
+            _c42.clear()
+    check("快取 key 含密碼：本人查得到同事", "colleague@example.com" in _r_owner42 and _g_owner42)
+    check("快取 key 含密碼：同帳號、不同密碼不拿行事曆聯絡人快取，改用這次的帳密向上游查",
+          ("cal", _bad42) in _calls42 and "colleague@example.com" not in _r_other42)
+    check("快取 key 含密碼：信件往來聯絡人也不共用", ("imap", _bad42) in _calls42)
+    check("快取 key 含密碼：部門群組也不共用", ("dir", _bad42) in _calls42 and _g_other42 == [])
+    check("快取 key 含密碼：同帳號同密碼再查仍走快取，不重查上游", _same_hit42)
+
 print("\n全部通過 ✅")

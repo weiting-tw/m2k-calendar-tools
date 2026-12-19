@@ -7,6 +7,9 @@
   查詢區間整個晚 8 小時，`now()`／`today()` 也差 8 小時。新增 `m2kcal.use_site_timezone()`，MCP server 與 CLI 入口先呼叫
   （沒設 TZ 才補台北，明確設了就照用）；Dockerfile 也設 `TZ=Asia/Taipei`，CI 的 image 檢查會確認時區真的是 +0800。
 - 未驗證：實機 CalDAV 查詢（需要帳密）。版號未調整，要發版時另外升。
+## 2026-12-19 依使用者快取的 key 改成帳號＋密碼指紋
+- 聯絡人、信件往來、部門群組、會議群組四個快取原本只用帳號當 key，改成與 `m2kcal.session_cookie` 一樣用帳號＋密碼指紋
+  （`_user_key`）。密碼一換就重新向上游查。測試在 `test_m2k.py` 第 42 段。版號未調整。
 
 ## 2026-12-19 CI 改在每個 PR 上跑
 - 新增 `.github/workflows/ci.yml`：PR（含 dependabot）都會跑測試；`docker.yml` 發佈前呼叫同一份，PR 綠燈就是發佈前那套。
