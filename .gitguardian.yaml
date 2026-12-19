@@ -1,0 +1,9 @@
+# GitGuardian／ggshield 設定。
+# 這裡只列「確定是測試假值」的單一字串，用 SHA-256 雜湊記，不寫明文。
+# 不要用 paths-ignore 整個略過 tests/：測試裡要是真的混進密碼，還是要被抓到。
+# 新的測試假密碼請用 tests/test_m2k.py 的 FAKE_PW，就不會再需要往這裡加。
+version: 2
+secret:
+  ignored-matches:
+    - name: PR #38 passkey 測試曾用的假密碼（commit e0fbf44，下一個 commit 已換掉）
+      match: 3c3f9dd15a1a1432ec4d0f633181b37bbe79271b71e384a817e4757d5181a637
