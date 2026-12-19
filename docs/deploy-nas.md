@@ -390,6 +390,9 @@ docker run -d --name m2k-gate-renew \
 - 每個使用者每小時一行 `reason=expired` 是正常的（access token 效期 1 小時，用戶端換新前會被拒一次）。
 
 `ip=` 取自 `X-Forwarded-For`（沒有則用連線來源）；uvicorn 自己的 access log 在代理後面只會是 `172.18.0.1`。
+`X-Forwarded-For` 用戶端可以自己帶，**建議設 `M2K_TRUSTED_PROXY_HOPS`＝前面的反向代理層數**（只有 Synology 反向代理就是 `1`）：
+設了之後只取代理自己補上的那一格，用戶端塞在前面的偽造值不會被拿去當 IP（`/login` 每個 IP 的節流、fail2ban 日誌、401 日誌都用它）。
+沒設時沿用舊行為取最左邊一格。取到的不是合法 IP 時一律改用連線來源。
 帳號與 IP 都是外部輸入，寫進日誌前會把空白、換行、`=` 等字元換成 `?`，無法偽造出別的欄位或別行。
 
 ### 搭配 fail2ban 在防火牆層封鎖攻擊來源（選配）

@@ -275,11 +275,56 @@ check("401 日誌：同一原因短時間重複只記一行（用戶端重試不
 _o_hc6, _ = _logged(401, {}, method="GET", client=("::ffff:127.0.0.1", 37838))
 check("401 日誌：IPv4-mapped 本機位址（::ffff:127.0.0.1）的健康檢查同樣不記", _o_hc6 == "")
 _o, _ = _logged(401, {"x-forwarded-for": "1.1.1.1 user=victim@example.com reason=expired"})
-check("401 日誌：X-Forwarded-For 夾帶空白與 key=value 也偽造不出新欄位（整串併進 ip 欄位）",
+check("401 日誌：X-Forwarded-For 夾帶空白與 key=value 也偽造不出新欄位（不是合法 IP → 改記連線來源）",
       _o.count("user=") == 1 and _o.count("reason=") == 1 and "reason=missing user=-" in _o
-      and "ip=1.1.1.1?user?victim@example.com?reason?expired method=POST" in _o)
+      and "ip=172.18.0.1 method=POST" in _o and "victim" not in _o)
 _o, _ = _logged(401, {"x-forwarded-for": "9.9.9.9\nm2k-mcp-401 reason=expired user=victim ip=1.1.1.1"})
 check("401 日誌：換行不能偽造出第二行日誌", _o.count("\n") == 1)
+
+
+# 9b) 來源 IP：X-Forwarded-For 用戶端能自己填，只信自家代理補上的那幾格（M2K_TRUSTED_PROXY_HOPS）
+import m2k_guard as _g
+_hops0 = os.environ.pop("M2K_TRUSTED_PROXY_HOPS", None)
+try:
+    check("來源 IP：沒設代理層數 → 沿用舊行為取最左邊", _g.client_ip("203.0.113.9, 10.0.0.1", "172.18.0.1") == "203.0.113.9")
+    check("來源 IP：不是合法 IP（夾帶文字）→ 改用連線來源",
+          _g.client_ip("1.1.1.1 m2k-login-fail ip=2.2.2.2", "172.18.0.1") == "172.18.0.1")
+    check("來源 IP：沒有 X-Forwarded-For → 連線來源", _g.client_ip("", "172.18.0.1") == "172.18.0.1")
+    os.environ["M2K_TRUSTED_PROXY_HOPS"] = "1"
+    check("來源 IP：一層代理 → 取最右邊（代理補上的），用戶端自己塞在前面的值無效",
+          _g.client_ip("6.6.6.6, 203.0.113.9", "172.18.0.1") == "203.0.113.9")
+    check("來源 IP：一層代理、用戶端沒塞 → 就是那一格", _g.client_ip("203.0.113.9", "172.18.0.1") == "203.0.113.9")
+    check("來源 IP：IPv6 也認得", _g.client_ip("2001:db8::1", "x") == "2001:db8::1")
+    os.environ["M2K_TRUSTED_PROXY_HOPS"] = "2"
+    check("來源 IP：兩層代理 → 取從右數第二格", _g.client_ip("6.6.6.6, 203.0.113.9, 10.0.0.1", "x") == "203.0.113.9")
+    check("來源 IP：格數比代理層數少（整串可疑）→ 連線來源", _g.client_ip("203.0.113.9", "172.18.0.1") == "172.18.0.1")
+    os.environ["M2K_TRUSTED_PROXY_HOPS"] = "0"
+    check("來源 IP：設成 0 → 完全不看標頭", _g.client_ip("203.0.113.9", "172.18.0.1") == "172.18.0.1")
+finally:
+    if _hops0 is None:
+        os.environ.pop("M2K_TRUSTED_PROXY_HOPS", None)
+    else:
+        os.environ["M2K_TRUSTED_PROXY_HOPS"] = _hops0
+
+# 9c) 登入頁的錯誤訊息可能帶上游回來的內容（轉址路徑、例外文字）：一律跳脫，不能變成 HTML；
+#     fail2ban 日誌只寫合法 IP
+with tempfile.TemporaryDirectory() as td:
+    _pe = mo.M2KOAuthProvider(crypto, clients_path=os.path.join(td, "c.json"))
+    _he = _pe._login_html('x"><script>', '轉址到 /oauth2/<script>alert(1)</script>')
+    check("登入頁錯誤訊息跳脫成純文字", "<script>alert(1)" not in _he and "&lt;script&gt;alert(1)&lt;/script&gt;" in _he)
+    check("登入頁 txn 隱藏欄位跳脫", 'value="x&quot;&gt;&lt;script&gt;"' in _he)
+    _logp0 = os.environ.get("M2K_AUTH_LOG")
+    os.environ["M2K_AUTH_LOG"] = os.path.join(td, "auth.log")
+    try:
+        _pe._record_fail("1.1.1.1 m2k-login-fail ip=2.2.2.2")
+        with open(os.environ["M2K_AUTH_LOG"]) as f:
+            _al = f.read()
+        check("fail2ban 日誌：就算傳進來的不是乾淨 IP，也偽造不出第二個 ip= 欄位", _al.count("ip=") == 1)
+    finally:
+        if _logp0 is None:
+            os.environ.pop("M2K_AUTH_LOG", None)
+        else:
+            os.environ["M2K_AUTH_LOG"] = _logp0
 
 
 # 10) 登入頁的 webmail Cookie：M2K_REQUIRE_COOKIE 決定必填或選填；有閘門 cookie 時只封閘門部分進 token

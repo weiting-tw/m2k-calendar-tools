@@ -74,6 +74,7 @@ except ImportError:
     sys.exit('需要 mcp 2.3.x：pip install -U "mcp[cli]~=2.3.0"')
 
 import m2kcal  # 重用既有 CalDAV / ICS 邏輯
+import m2k_guard  # 來源 IP 判斷（client_ip）
 import m2kfree  # 共同空檔
 import m2knative  # 會議寫入（webmail 原生 API）
 from _version import __version__
@@ -1632,8 +1633,8 @@ class _Auth401LogMiddleware:
     def _log(self, scope):
         h = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
         peer = (scope.get("client") or ("?", 0))[0]
-        xff = h.get("x-forwarded-for", "").split(",")[0].strip()
-        ip = m2kcal.log_field(xff or peer)
+        xff = h.get("x-forwarded-for", "").strip()
+        ip = m2kcal.log_field(m2k_guard.client_ip(xff, peer))
         method = m2kcal.log_field(scope.get("method", "?"), 10)
         auth = h.get("authorization", "")
         user = ""
