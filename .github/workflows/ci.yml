@@ -108,7 +108,7 @@ jobs:
         include:
           - name: m2k-calendar
             file: Dockerfile
-            check: import sys; sys.path.insert(0, 'src'); import m2k_mcp_server
+            check: import sys, time; sys.path.insert(0, 'src'); import m2k_mcp_server; assert time.strftime('%z') == '+0800', 'image 的時區不是台北（缺 tzdata？）'
           - name: m2k-gate-renew
             file: docker/renew/Dockerfile
             check: import sys; sys.path.insert(0, 'scripts'); import auto_renew_gate_cookie, playwright

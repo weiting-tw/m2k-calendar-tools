@@ -5351,4 +5351,27 @@ finally:
 check("renew 腳本 main（orca 模式）：帳號預設取自環境變數 SMTP_USERNAME，--email 可覆寫，並傳給 acquire_orca",
       _rec40 == ["env@example.test", "arg@example.test"])
 
+# 41) 行程時區跟著站台：caldav 把 naive 時間當系統時區換 UTC，容器預設 UTC 時查詢區間會晚 8 小時。
+#     入口呼叫 use_site_timezone() 後，台北 14:00 要送成 06:00Z；明確設了 TZ 就照用。
+#     改的是整個行程的時區，所以在子行程裡測，不影響這支測試後面的部分。
+import subprocess as _sp41
+_probe41 = (
+    "import sys, datetime as dt; sys.path.insert(0, %r); import m2kcal;"
+    "from caldav.elements.cdav import _to_utc_date_string as f;"
+    "m2kcal.use_site_timezone(); print(f(dt.datetime(2026, 12, 21, 14, 0)))"
+) % os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
+def _run41(tz):
+    env = {k: v for k, v in os.environ.items() if k != "TZ"}
+    if tz:
+        env["TZ"] = tz
+    r = _sp41.run([sys.executable, "-c", _probe41], env=env, capture_output=True, text=True, timeout=60)
+    return r.stdout.strip() or r.stderr.strip()[-300:]
+check("沒設 TZ：use_site_timezone 後，naive 台北 14:00 送給 CalDAV 是 06:00Z", _run41("") == "20261221T060000Z")
+check("明確設 TZ=UTC：照用，不覆蓋", _run41("UTC") == "20261221T140000Z")
+_srv_src41 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src", "m2k_mcp_server.py"),
+                  encoding="utf-8").read()
+_main41 = _srv_src41.split('if __name__ == "__main__":', 1)[1]
+check("MCP server 入口先呼叫 use_site_timezone 才做別的事",
+      _main41.lstrip().startswith("m2kcal.use_site_timezone()"))
+
 print("\n全部通過 ✅")

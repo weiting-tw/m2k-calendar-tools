@@ -2,6 +2,12 @@
 
 最後更新：2026-12-19（重拿 sidecar 新增軟體通行金鑰模式）
 
+## 2026-12-19 修正：容器裡查行程的時間區間晚 8 小時
+- 程式把 naive 時間當台北時間，但 caldav 把 naive 時間當系統時區換 UTC；主服務容器沒設 TZ（預設 UTC），
+  查詢區間整個晚 8 小時，`now()`／`today()` 也差 8 小時。新增 `m2kcal.use_site_timezone()`，MCP server 與 CLI 入口先呼叫
+  （沒設 TZ 才補台北，明確設了就照用）；Dockerfile 也設 `TZ=Asia/Taipei`，CI 的 image 檢查會確認時區真的是 +0800。
+- 未驗證：實機 CalDAV 查詢（需要帳密）。版號未調整，要發版時另外升。
+
 ## 2026-12-19 CI 改在每個 PR 上跑
 - 新增 `.github/workflows/ci.yml`：PR（含 dependabot）都會跑測試；`docker.yml` 發佈前呼叫同一份，PR 綠燈就是發佈前那套。
 - 補上原本沒跑的：`tests/test_oauth.py`、ruff（只開 `ruff.toml` 列的規則）、行事曆 App 的 tsc 與重建後 `dist/` 一致性；

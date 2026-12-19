@@ -40,6 +40,21 @@ from html import escape as _esc
 
 TW_TZ = dt.timezone(dt.timedelta(hours=8))  # Asia/Taipei
 
+
+def use_site_timezone():
+    """讓行程時區跟著站台（台北），只在程式入口呼叫。
+
+    程式各處的 naive datetime（parse_when、datetime.now()、date.today()）都當台北牆鐘時間用，
+    但 caldav 把 naive 時間當「系統時區」換成 UTC。容器預設是 UTC，沒設 TZ 時查詢區間會晚 8 小時
+    （查 12/21 整天＝查台北 08:00 到隔天 08:00），清晨的會議查不到，now() 與 today() 也差 8 小時。
+    不在 import 時改：重拿通行證的 sidecar 也 import 這個模組，它的 TZ 有自己的用途（活動時段）。
+    已經明確設了 TZ 就照用。"""
+    if os.environ.get("TZ"):
+        return
+    os.environ["TZ"] = "Asia/Taipei"
+    if hasattr(time, "tzset"):      # Windows 沒有 tzset
+        time.tzset()
+
 def _caldav():
     """延遲載入 caldav。ICS 產生/解析、時間處理這些純函式用不到它，
     頂層 import 會讓「離線測試」也被迫安裝 CalDAV 相關套件
@@ -2338,6 +2353,7 @@ def cmd_book(args):
 
 
 def main():
+    use_site_timezone()
     ap = argparse.ArgumentParser(description="Mail2000 (m2k) 行事曆 CLI — 走 CalDAV")
     sub = ap.add_subparsers(dest="cmd", required=True)
 

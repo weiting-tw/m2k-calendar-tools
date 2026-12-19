@@ -1668,6 +1668,7 @@ def _run_http(server: "MCPServer", host: str, port: int, issuer: str | None = No
 
 
 if __name__ == "__main__":
+    m2kcal.use_site_timezone()      # 先於任何時間計算；理由見該函式
     ap = argparse.ArgumentParser(description="m2k 行事曆 MCP server")
     ap.add_argument("--http", action="store_true",
                     help="streamable-http 模式（憑證走每請求 Basic 標頭）")
