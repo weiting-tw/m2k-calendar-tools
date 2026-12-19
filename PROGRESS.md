@@ -22,6 +22,13 @@
   以前看訊息有沒有「過期」「查無此帳號」，改措辭就會壞（`_feeds_json` 的註解還特別警告別寫「過期」）；現在看類別。
 - 丟這兩種錯的地方與以前訊息含那幾個字的地方一一對應，行為不變；訊息文字照舊給人看。測試在 `test_m2k.py` 第 44 段。版號未調整。
 
+## 2026-12-19 重構：從 m2kcal.py 拆出 m2k_core、m2k_ics、m2k_render
+- 純搬移，程式本身一行沒改（38 個函式／類別／常數搬家前後 AST 完全相同）：
+  `m2k_core`（錯誤類別、台北時區、略過提示）、`m2k_ics`（時間解析、ICS 產生與解析、重複規則）、
+  `m2k_render`（事件整理成文字、看板 HTML、UI JSON）。`m2kcal` 重新匯出這些名稱，`m2kcal.X` 的用法照舊。
+- 重拿 sidecar 的 Dockerfile 一起 COPY 這三個檔；CI 的 sidecar image 檢查加上 `import m2kcal`（原本只 import 腳本，
+  m2kcal 是在函式裡才載入，漏 COPY 也檢查不到）。版號未調整。
+
 ## 2026-12-19 CI 改在每個 PR 上跑
 - 新增 `.github/workflows/ci.yml`：PR（含 dependabot）都會跑測試；`docker.yml` 發佈前呼叫同一份，PR 綠燈就是發佈前那套。
 - 補上原本沒跑的：`tests/test_oauth.py`、ruff（只開 `ruff.toml` 列的規則）、行事曆 App 的 tsc 與重建後 `dist/` 一致性；

@@ -1,7 +1,7 @@
 # m2k-gate-renew：無人值守重拿共用 SSO 閘門通行證的 sidecar，與對外服務的 m2k-calendar 主容器分開。
 # 只有這個容器拿得到解密金鑰（M2K_RENEW_KEY）；主容器完全不知道密碼或 TOTP 金鑰的存在。
 #
-# 建置（從 repo 根目錄，context 是根目錄，因為要 COPY scripts/ 與 src/m2kcal.py）：
+# 建置（從 repo 根目錄，context 是根目錄，因為要 COPY scripts/ 與 src/m2kcal.py 等）：
 #   docker build -f docker/renew/Dockerfile -t m2k-gate-renew .
 #
 # 執行時掛兩個 volume（見 docs/deploy-nas.md）：
@@ -23,8 +23,9 @@ RUN apt-get update && apt-get upgrade -y \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # gate_cookie_lib 的 pick_gate／gate_expiry 要跟主服務用同一套 gate_cookie() 格式驗證，
-# 不要各自長出一份不一致的規則；m2kcal.py 頂層只 import 標準函式庫，拉進來不會多裝別的套件
-COPY src/m2kcal.py src/m2kcal.py
+# 不要各自長出一份不一致的規則；m2kcal.py 頂層只 import 標準函式庫與它拆出去的 m2k_core／m2k_ics／m2k_render
+# （同樣只用標準函式庫），四個檔都要一起 COPY，拉進來不會多裝別的套件
+COPY src/m2kcal.py src/m2k_core.py src/m2k_ics.py src/m2k_render.py src/
 COPY scripts/gate_cookie_lib.py scripts/secret_seal.py scripts/atomic_file.py scripts/totp.py \
      scripts/auto_renew_gate_cookie.py scripts/
 
