@@ -5524,4 +5524,40 @@ finally:
 check("公用行事曆連線失敗 → 一般 M2KError，不當成 session 失效去重換",
       _x44 is not None and not isinstance(_x44, m2kcal.M2KSessionExpired))
 
+# 44b) 用錯誤類別的呼叫端：查無帳號健檢、共同空檔的 session 重換
+_sv44 = (m2kcal.session_cookie, m2kcal.fetch_schedule, m2kcal.connect)
+def _fs44(cookie, em, s0, e0):
+    if em.startswith("ghost"):
+        raise m2kcal.M2KNoAccount("查無此帳號：" + em)
+    if em.startswith("words"):
+        raise m2kcal.M2KError("帳號設定已過期，查無此帳號的處理請洽管理者")    # 有那幾個字但不是那兩種錯
+    if cookie == "old":
+        raise m2kcal.M2KSessionExpired("webmail Cookie 無效或已過期（HTTP 410）")
+    return []
+m2kcal.session_cookie = lambda auth, force=False, gate="": "old"
+m2kcal.fetch_schedule = _fs44
+m2kcal.connect = lambda auth: object()
+try:
+    if srv:
+        _miss44, _ok44 = srv._missing_accounts(("u", "me@example.com", "pw"),
+                                               ["ghost@example.com", "words@example.com"])
+        check("_missing_accounts：只有 M2KNoAccount 算查無，訊息碰巧有那幾個字的一般錯誤不算",
+              _miss44 == ["ghost@example.com"] and _ok44)
+        check("_account_exists：M2KNoAccount → False，其他錯誤 → 不確定（None）",
+              srv._account_exists(("u", "me@example.com", "pw"), "ghost@example.com") is False
+              and srv._account_exists(("u", "me@example.com", "pw"), "words@example.com") is None)
+    _refreshed44 = []
+    _src44 = m2kfree.live_busy_source(("u", "me@example.com", "pw"), cookie="old",
+                                      refresh_cookie=lambda: _refreshed44.append(1) or "new")
+    _b44, _u44 = _src44(["peer@example.com"], dt.datetime(2026, 10, 1), dt.datetime(2026, 10, 2))
+    check("共同空檔：M2KSessionExpired → 重換一次 session 後查到", _refreshed44 == [1]
+          and "peer@example.com" in _b44 and "peer@example.com" not in _u44)
+    _refreshed44.clear()
+    _b44, _u44 = _src44(["words@example.com", "ghost@example.com"], dt.datetime(2026, 10, 1), dt.datetime(2026, 10, 2))
+    check("共同空檔：一般錯誤（訊息有「過期」）不重換；查無帳號標成查無",
+          _refreshed44 == [] and _u44.get("words@example.com") == m2kfree.LOOKUP_FAILED
+          and _u44.get("ghost@example.com") == m2kfree.NO_ACCOUNT)
+finally:
+    m2kcal.session_cookie, m2kcal.fetch_schedule, m2kcal.connect = _sv44
+
 print("\n全部通過 ✅")
