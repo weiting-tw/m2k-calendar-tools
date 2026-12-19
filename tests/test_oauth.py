@@ -8,6 +8,7 @@ import sys
 import time
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+import _offline  # noqa: F401  擋掉對外連線，漏 stub 時整支失敗（見 tests/_offline.py）
 os.environ["M2K_GATE_COOKIE_FILE"] = "/nonexistent/gate-cookie"     # 共用閘門 cookie 檔：預設不存在，各測試自己指定
 
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM

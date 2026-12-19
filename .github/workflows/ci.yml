@@ -1,0 +1,171 @@
+# 測試閘門：PR 上跑，合併進 main 時 docker.yml 也會呼叫同一份（workflow_call），
+# 所以 PR 上綠燈＝合併後發佈前會跑的那一套。
+#
+# 以前只有 push main 才跑測試：PR（包含 dependabot 的套件更新）在合併前沒有任何檢查，
+# 壞掉要等合併後、image 發佈被擋下才知道。
+#
+# 這個 workflow 不用任何 secret，fork 與 dependabot 的 PR 也能跑。
+name: ci
+
+on:
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # PR 上新 push 進來就取消舊的那次；被 docker.yml 呼叫時用 run_id，不會互相取消
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements*.txt
+      - name: 公司內部資訊掃描（信箱／部門代碼／組織樹路徑／內部主機）
+        # 這個 repo 是公開的，而工具是對公司 webmail 寫的，很容易在註解或測試資料
+        # 裡帶進真實資訊。放最前面：髒東西不該等測試跑完才發現。
+        run: python tests/check_no_org_info.py
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+      - name: 使用者腳本離線測試（jsdom）
+        run: |
+          npm ci
+          npm test
+
+      - name: 安裝 Python 相依（requirements-dev.txt = Docker image 那份 requirements.txt + 檢查工具）
+        run: python -m pip install --quiet -r requirements-dev.txt
+
+      - name: Lint（ruff：未定義名稱、未用 import、語法錯誤）
+        run: ruff check --output-format=github .
+
+      - name: 行事曆離線單元測試
+        run: python tests/test_m2k.py
+
+      - name: OAuth bridge 離線單元測試
+        run: python tests/test_oauth.py
+
+      - name: MCP 煙霧測試（實際啟動 server；上游導到本機，免網路與帳密）
+        # image 會裝 requirements 範圍內當下最新的 mcp，這裡擋住不相容的新版上 :latest
+        run: python tests/smoke_mcp.py
+
+      - name: healthcheck 腳本可執行（server 沒起來時要回 unhealthy）
+        run: |
+          if python src/healthcheck.py; then
+            echo "::error::server 沒啟動卻回報 healthy" && exit 1
+          fi
+
+  calendar-app:
+    # show_calendar 的 UI 讀的是 commit 進來的 dist/calendar.html，image 也是 COPY 這份；
+    # 只改 src 沒重建，或重建後的結果跟 commit 的不同，使用者拿到的就是舊畫面。
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/calendar
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: apps/calendar/package-lock.json
+      - run: npm ci
+      - name: 型別檢查（tsc --noEmit）
+        run: npm run check
+      - name: 重建 dist/calendar.html
+        run: npm run build
+      - name: dist 要跟 src 一致
+        run: |
+          if ! git diff --quiet -- dist; then
+            git diff --stat -- dist
+            echo "::error file=apps/calendar/dist/calendar.html::dist/calendar.html 跟 src 重建的結果不同：在 apps/calendar 跑 npm run build 後一起 commit"
+            exit 1
+          fi
+
+  docker-build:
+    # 只在 PR 上跑：合併後 docker.yml 的發佈步驟本來就會 build（多平台）。
+    # 這裡只 build amd64、不推送，確認兩個 Dockerfile 都還建得起來、裝好的套件 import 得動。
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: m2k-calendar
+            file: Dockerfile
+            check: import sys; sys.path.insert(0, 'src'); import m2k_mcp_server
+          - name: m2k-gate-renew
+            file: docker/renew/Dockerfile
+            check: import sys; sys.path.insert(0, 'scripts'); import auto_renew_gate_cookie, playwright
+    name: docker-build (${{ matrix.name }})
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: ${{ matrix.file }}
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: ci/${{ matrix.name }}:pr
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+      - name: image 裡的程式 import 得動
+        run: docker run --rm --entrypoint python3 "ci/${{ matrix.name }}:pr" -c "${{ matrix.check }}"
+
+  version:
+    # 合併進 main 時，發佈步驟看 src/_version.py：版號在 Docker Hub 已存在就整個跳過。
+    # 在 PR 上先講清楚合併後會不會發新版，免得以為發了、其實沒有。
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - name: 版號檢查
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          IMAGE: a26007565/m2k-calendar
+        run: |
+          ver() { sed -n 's/^__version__ = "\(.*\)"/\1/p'; }
+          new=$(git show "$HEAD_SHA:src/_version.py" | ver)
+          old=$(git show "$BASE:src/_version.py" | ver)
+          # 會進 image 的檔案：主 image（Dockerfile）與 sidecar（docker/renew/Dockerfile）各自 COPY 的範圍
+          shipped=$(git diff --name-only "$BASE...$HEAD_SHA" \
+            | grep -E '^(src/|apps/calendar/dist/|requirements\.txt$|Dockerfile$|docker/|scripts/)' || true)
+          if [ "$new" = "$old" ]; then
+            if [ -n "$shipped" ]; then
+              echo "::warning file=src/_version.py::版號沒動（$old），但這個 PR 改到會進 image 的檔案；合併後 CI 不會發新版 image"
+              echo "$shipped"
+            else
+              echo "版號沒動（$old），也沒改到會進 image 的檔案"
+            fi
+            exit 0
+          fi
+          if [ "$(printf '%s\n%s\n' "$old" "$new" | sort -V | tail -n1)" != "$new" ]; then
+            echo "::error file=src/_version.py::版號只能往上：$old → $new"
+            exit 1
+          fi
+          if curl -fsS "https://hub.docker.com/v2/repositories/${IMAGE}/tags/${new}" > /dev/null 2>&1; then
+            echo "::error file=src/_version.py::${IMAGE}:${new} 已經在 Docker Hub 上，合併後會跳過發佈；換一個版號"
+            exit 1
+          fi
+          echo "合併後會發佈 ${new}（原本 ${old}）"

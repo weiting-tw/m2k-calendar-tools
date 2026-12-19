@@ -74,7 +74,6 @@
   M2K_RENEW_APPROVAL_TIMEOUT_SECONDS  approval：等你核准的秒數（預設 180；Entra 自己的核准時限
                                  我們沒實測過，請看第一次實機的結果調整）
 """
-import base64
 import os
 import re
 import sys

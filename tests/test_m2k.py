@@ -9,6 +9,7 @@ import os
 import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
+import _offline  # noqa: F401  擋掉對外連線，漏 stub 時整支失敗（見 tests/_offline.py）
 os.environ["M2K_GATE_COOKIE_FILE"] = "/nonexistent/gate-cookie"     # 共用閘門 cookie 檔：預設不存在，各測試自己指定
 import m2kcal
 import m2kfree
@@ -709,8 +710,11 @@ if srv:
     class _FakeCal0:
         def freebusy_request(self, s, e): return _FakeFB0()
     _orig = (m2kcal.connect, m2kcal.pick_calendar, m2kcal.creds, m2kcal.busy_from_shared,
-             m2kcal.fetch_schedule, os.environ.pop("M2K_COOKIE", None))   # .env 可能真的有 cookie，這段要測「沒有」
+             m2kcal.fetch_schedule, m2kcal.session_cookie,
+             os.environ.pop("M2K_COOKIE", None))   # .env 可能真的有 cookie，這段要測「沒有」
     m2kcal.connect = lambda auth: object()
+    # 沒貼 Cookie 時 server 會用帳密自動登入換 session；不擋的話會拿假帳密真的去登入公司 webmail
+    m2kcal.session_cookie = lambda auth, force=False, gate="": ""
     m2kcal.pick_calendar = lambda p, name=None: _FakeCal0()
     m2kcal.creds = lambda: ("u", "user@example.com", "pw")
     # busy_from_shared 現在每人各自一份（共同空檔要指得出誰擋住）
@@ -723,8 +727,9 @@ if srv:
         fs = srv.find_free_slots(duration_minutes=60, start="2026-09-21", days=1,
                                  attendees=["shared@example.com", "nobody@example.com"])
     finally:
-        m2kcal.connect, m2kcal.pick_calendar, m2kcal.creds, m2kcal.busy_from_shared, m2kcal.fetch_schedule = _orig[:5]
-        if _orig[5] is not None: os.environ["M2K_COOKIE"] = _orig[5]
+        (m2kcal.connect, m2kcal.pick_calendar, m2kcal.creds, m2kcal.busy_from_shared,
+         m2kcal.fetch_schedule, m2kcal.session_cookie) = _orig[:6]
+        if _orig[6] is not None: os.environ["M2K_COOKIE"] = _orig[6]
     check("find_free_slots 沒 Cookie → 改讀已分享行事曆並說明（提到 Cookie 與 others_agenda）",
           "沒有 webmail Cookie" in fs and "others_agenda" in fs)
     check("find_free_slots 沒 Cookie → 列出未分享者、已分享者的忙碌有扣掉（09–12 忙，12:00 起有空）",

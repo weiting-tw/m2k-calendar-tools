@@ -1,0 +1,5 @@
+# 只開抓得到真錯誤的規則（未定義名稱、未用 import、語法錯誤），不管排版。
+target-version = "py312"
+
+[lint]
+select = ["F", "E9"]
