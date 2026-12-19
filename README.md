@@ -23,6 +23,7 @@ skill/        m2k-calendar skill（供 Claude 匯入）
 |---|---|---|---|
 | `userscripts/m2k-calendar.user.js` | **webmail 使用者腳本**：排會議（搜人/搜部門遞迴/貼 email 批次加與會者、查看所有與會者忙碌時段與共同空檔、一鍵建立）＋ 多人看板（可用 email 加人、不必對方分享） | 沿用瀏覽器登入（同源、免 CORS、免 token） | ✅ 離線 69 項 + 排程端點實機探測；⏳ 時間軸畫面待實機看一次 |
 | `src/m2kcal.py` | 行事曆 CLI：查詢 / book / 看板 / 加與會者 | CalDAV Basic（需應用程式密碼） | ✅ 真實環境驗證（讀+寫+看板） |
+| `src/m2k_core.py`、`src/m2k_ics.py`、`src/m2k_render.py` | 從 m2kcal 拆出的共用部分：錯誤類別與台北時區、ICS 產生／解析、把事件整理成文字／看板／UI JSON（m2kcal 會重新匯出，用法不變） | — | ✅ 離線測試 |
 | `src/m2kgroup.py` | 群組展開 CLI | 需帶瀏覽器 session token（SAML 限制） | ✅ 語法 + 離線測試通過 |
 | `src/m2k_mcp_server.py` | MCP server：讓 Claude 查行程/建會議 | 同 m2kcal（環境變數/.env） | ✅ 語法驗證 |
 | `skill/SKILL.md` | m2k-calendar skill | — | ✅ |
