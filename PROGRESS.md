@@ -22,6 +22,14 @@
   以前看訊息有沒有「過期」「查無此帳號」，改措辭就會壞（`_feeds_json` 的註解還特別警告別寫「過期」）；現在看類別。
 - 丟這兩種錯的地方與以前訊息含那幾個字的地方一一對應，行為不變；訊息文字照舊給人看。測試在 `test_m2k.py` 第 44 段。版號未調整。
 
+## 2026-12-19 重構：從 m2kcal.py 拆出 m2k_guard、m2k_webmail
+- 純搬移，52 個函式／常數搬家前後 AST 完全相同：`m2k_guard`（稽核日誌、憑證失效保護）、
+  `m2k_webmail`（SSO 閘門 cookie、用帳密換 session、排程端點、公用行事曆）。`m2kcal` 重新匯出，`m2kcal.X` 照舊。
+  `m2kcal.py` 剩下 CalDAV、通訊錄、IMAP、寫入與 CLI。
+- 測試要換掉排程端點／公用行事曆的網路呼叫時，改換 `m2k_webmail._sched_get`、`m2k_webmail._feeds_get`
+  （呼叫它們的 `fetch_schedule` 等已搬到 `m2k_webmail`）。換錯地方時 `tests/_offline.py` 會讓整支測試失敗。
+- 重拿 sidecar 的 Dockerfile 一起 COPY 兩個新檔。版號未調整。
+
 ## 2026-12-19 重構：從 m2kcal.py 拆出 m2k_core、m2k_ics、m2k_render
 - 純搬移，程式本身一行沒改（38 個函式／類別／常數搬家前後 AST 完全相同）：
   `m2k_core`（錯誤類別、台北時區、略過提示）、`m2k_ics`（時間解析、ICS 產生與解析、重複規則）、
