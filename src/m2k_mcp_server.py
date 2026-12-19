@@ -208,7 +208,7 @@ def _others_schedule(cookie, emails, s, e, ctx=None, fetch=None):
             out[em] = fetch(cookie, em, s, e)
         except m2kcal.M2KError as err:
             # session 過期且是自動換來的 → 重換一次再試這人
-            if ctx is not None and "過期" in str(err):
+            if ctx is not None and isinstance(err, m2kcal.M2KSessionExpired):
                 if not relogged:
                     relogged = True
                     try:
@@ -928,7 +928,7 @@ def _account_exists(auth, email, gate="") -> "bool | None":
         m2kcal.fetch_schedule(cookie, email, s0, s0 + dt.timedelta(days=1))
         return True
     except m2kcal.M2KError as err:
-        return False if "查無此帳號" in str(err) else None
+        return False if isinstance(err, m2kcal.M2KNoAccount) else None
     except Exception:
         return None
 
@@ -948,7 +948,7 @@ def _missing_accounts(auth, attendees, gate="") -> tuple[list[str], bool]:
         try:
             m2kcal.fetch_schedule(cookie, em, s, e)
         except m2kcal.M2KError as err:
-            if "查無此帳號" in str(err):
+            if isinstance(err, m2kcal.M2KNoAccount):
                 missing.append(em)
         except Exception:
             pass          # 網路/逾時不代表帳號不存在，別誤擋
@@ -1349,7 +1349,7 @@ def _public_calendars(ctx):
     try:
         return cookie, m2kcal.public_calendars(cookie)
     except m2kcal.M2KError as err:
-        if ctx is None or "過期" not in str(err):
+        if ctx is None or not isinstance(err, m2kcal.M2KSessionExpired):
             raise
         fresh = _cookie_refresh(ctx).strip()
         if not fresh or fresh == cookie:

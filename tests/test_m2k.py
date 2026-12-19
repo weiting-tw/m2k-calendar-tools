@@ -635,12 +635,18 @@ check("render_schedule 已接受/自建不加標記", "熱舞社\n" in rs + "\n"
 check("render_schedule 查不到的人列出原因", "⚠ 查不到：查無此帳號：ghost" in rs)
 _r = False
 try: m2kcal.parse_schedule({"rspCode": -102}, "nobody@example.com")
-except m2kcal.M2KError as e: _r = "查無此帳號" in str(e)
-check("parse_schedule rspCode -102 → 查無此帳號", _r)
+except m2kcal.M2KError as e: _r = "查無此帳號" in str(e) and isinstance(e, m2kcal.M2KNoAccount)
+check("parse_schedule rspCode -102 → 查無此帳號（M2KNoAccount）", _r)
+_r = None
+try: m2kcal.parse_schedule({"rspCode": -102, "rspMsg": "unknown request."}, "nobody@example.com")
+except m2kcal.M2KError as e: _r = e
+check("parse_schedule rspCode -102 但有 rspMsg（路徑打錯）→ 不是查無帳號",
+      _r is not None and not isinstance(_r, m2kcal.M2KNoAccount) and "unknown request." in str(_r))
 _r = False
 try: m2kcal.parse_schedule({"rspCode": -100, "rspMsg": "Invalid Session"}, "a@example.com")
-except m2kcal.M2KError as e: _r = "無效或已過期" in str(e) and "key=" in str(e)
-check("parse_schedule rspCode -100 → Cookie 無效或已過期，指名 key cookie", _r)
+except m2kcal.M2KError as e: _r = ("無效或已過期" in str(e) and "key=" in str(e)
+                                   and isinstance(e, m2kcal.M2KSessionExpired))
+check("parse_schedule rspCode -100 → Cookie 無效或已過期，指名 key cookie（M2KSessionExpired）", _r)
 _r = False
 try: m2kcal.fetch_schedule("", "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
 except m2kcal.M2KError as e: _r = "M2K_COOKIE" in str(e)
@@ -671,18 +677,19 @@ try:
     m2kcal.fetch_schedule("  " + _gate_cookie + " ", "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
     check("fetch_schedule 整串 Cookie（含 _oauth2_proxy_0/_1）原樣送出，不裁成只剩 key", _sent == [_gate_cookie])
     m2kcal._sched_get = lambda c, e, st, et: (302, "text/html", "<html>302 Found</html>")
-    _msg = ""
+    _msg, _exc = "", None
     try: m2kcal.fetch_schedule(_gate_cookie, "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
-    except m2kcal.M2KError as e: _msg = str(e)
+    except m2kcal.M2KError as e: _msg, _exc = str(e), e
     check("fetch_schedule 被 302 導去登入 → 講是 SSO 閘門並教人複製整串（含 _oauth2_proxy）",
           "SSO" in _msg and "302" in _msg and "_oauth2_proxy" in _msg)
-    check("302 閘門訊息含「過期」：讓自動換來的 session 失效時，讀取路徑照舊重登一次", "過期" in _msg)
+    check("302 閘門 → M2KSessionExpired：讓自動換來的 session 失效時，讀取路徑照舊重登一次",
+          isinstance(_exc, m2kcal.M2KSessionExpired))
     m2kcal._sched_get = lambda c, e, st, et: (403, "text/html", "<html>403</html>")
-    _msg3 = ""
+    _msg3, _exc3 = "", None
     try: m2kcal.fetch_schedule(_gate_cookie, "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
-    except m2kcal.M2KError as e: _msg3 = str(e)
-    check("fetch_schedule 被 403 擋 → 點名來源 IP 可能被擋，且含「過期」讓讀取路徑照舊重登一次",
-          "IP" in _msg3 and "403" in _msg3 and "過期" in _msg3)
+    except m2kcal.M2KError as e: _msg3, _exc3 = str(e), e
+    check("fetch_schedule 被 403 擋 → 點名來源 IP 可能被擋，且是 M2KSessionExpired 讓讀取路徑照舊重登一次",
+          "IP" in _msg3 and "403" in _msg3 and isinstance(_exc3, m2kcal.M2KSessionExpired))
     _orig_feeds = m2kcal._feeds_get
     m2kcal._feeds_get = lambda c, p, params=None: (302, "text/html", "")
     _msg2 = ""
@@ -748,7 +755,7 @@ if srv:
     def _fake_fetch(cookie, email, s, e):
         assert cookie == "ck=1", "要把 cookie 原樣傳下去"
         if email not in _fake_sched:
-            raise m2kcal.M2KError(f"查無此帳號：{email}")
+            raise m2kcal.M2KNoAccount(f"查無此帳號：{email}")
         return _fake_sched[email]
     class _FakeFB:
         data = "BEGIN:VFREEBUSY\r\nFREEBUSY:20260921T020000Z/20260921T030000Z\r\nEND:VFREEBUSY\r\n"  # 自己 10:00–11:00 忙
@@ -1154,7 +1161,7 @@ if srv:
         check("UI：未分享改走排程不再出現在 notes", not any("排程" in n or "未分享" in n for n in _pl["notes"]))
 
         # 查無帳號：照實說，不要說成「未分享」
-        def _ghost(ck, em, s0, e0): raise m2kcal.M2KError("查無此帳號：" + em)
+        def _ghost(ck, em, s0, e0): raise m2kcal.M2KNoAccount("查無此帳號：" + em)
         m2kcal.fetch_schedule = _ghost
         _pl2 = srv._calendar_payload(dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 28),
                                      None, "ghost@example.com")
@@ -2435,10 +2442,10 @@ try:
         for _call in (lambda: m2kcal.public_calendars("key=K"),
                       lambda: m2kcal.fetch_public("key=K", "r1@example.com",
                                                   dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))):
-            try: _call(); _msg = ""
-            except m2kcal.M2KError as _err: _msg = str(_err)
-            check(f"公用行事曆 session 失效（{_why}）→ M2KError 且訊息含「過期」（呼叫端靠它重換）",
-                  "過期" in _msg)
+            try: _call(); _exc = None
+            except m2kcal.M2KError as _err: _exc = _err
+            check(f"公用行事曆 session 失效（{_why}）→ M2KSessionExpired（呼叫端靠它重換）",
+                  isinstance(_exc, m2kcal.M2KSessionExpired) and "過期" in str(_exc))
     m2kcal._feeds_get = _fake_feeds
     try: m2kcal.public_calendars(""); _msg = ""
     except m2kcal.M2KError as _err: _msg = str(_err)
@@ -3531,8 +3538,8 @@ try:
             # 已快取的 session 中途過期（最常見）：fetch 回「過期」→ 重換 → 顯示共用閘門失效，每個同樣過期的人都一樣
             _bi.__import__ = _dead_login()
             def _fetch_expired(ck, em, s_, e_):
-                if em.startswith("c@"): raise m2kcal.M2KError("查無此帳號：" + em)
-                raise m2kcal.M2KError("webmail 的 SSO 閘門沒接受這組 Cookie（HTTP 302）。已失效、過期；請重貼")
+                if em.startswith("c@"): raise m2kcal.M2KNoAccount("查無此帳號：" + em)
+                raise m2kcal.M2KSessionExpired("webmail 的 SSO 閘門沒接受這組 Cookie（HTTP 302）。已失效、過期；請重貼")
             _ctx_h = type("C", (), {"headers": None})()
             _got, _dr = srv._others_schedule("old-cookie", ["a@x.com", "b@x.com", "c@x.com"], dt.datetime(2026, 1, 1), dt.datetime(2026, 1, 2), _ctx_h, fetch=_fetch_expired)
             check("_others_schedule：重換因共用閘門失效而失敗 → 過期的人都顯示『請通知管理者』，不是『請重貼 Cookie』",
@@ -3541,7 +3548,7 @@ try:
 
             _bi.__import__ = _dead_login()
             _sv_pc, _sv_ck1 = m2kcal.public_calendars, srv._cookie
-            m2kcal.public_calendars = lambda ck: (_ for _ in ()).throw(m2kcal.M2KError("session 已過期"))
+            m2kcal.public_calendars = lambda ck: (_ for _ in ()).throw(m2kcal.M2KSessionExpired("session 已過期"))
             srv._cookie = lambda ctx, force=False: ("cached; key=1" if not force else _sv_ck1(ctx, force=True))
             _pc_err = None
             try:
@@ -5500,5 +5507,21 @@ try:
     check("retry_read 次數 0：失敗丟原本的例外", isinstance(_k43, ValueError))
 finally:
     m2kcal.RETRY_TRIES = _tries43
+
+# 44) session 失效與查無帳號用錯誤類別判斷，不看訊息文字
+#     以前靠訊息含「過期」決定要不要重換 session：一般錯誤訊息碰巧寫到這兩個字就會被誤判，改措辭也會讓重換失效
+_e44 = m2kcal.M2KError("帳號設定已過期，請洽管理者")     # 訊息有「過期」但不是 session 失效
+check("一般 M2KError 就算訊息有「過期」也不是 session 失效", not isinstance(_e44, m2kcal.M2KSessionExpired))
+check("M2KSessionExpired、M2KNoAccount 都是 M2KError（既有的 except M2KError 照樣接得住）",
+      issubclass(m2kcal.M2KSessionExpired, m2kcal.M2KError) and issubclass(m2kcal.M2KNoAccount, m2kcal.M2KError))
+_ff44 = m2kcal._feeds_get
+m2kcal._feeds_get = lambda c, p, params=None: (_ for _ in ()).throw(__import__("requests").ConnectionError("reset"))
+try:
+    try: m2kcal.public_calendars("key=K"); _x44 = None
+    except m2kcal.M2KError as _e: _x44 = _e
+finally:
+    m2kcal._feeds_get = _ff44
+check("公用行事曆連線失敗 → 一般 M2KError，不當成 session 失效去重換",
+      _x44 is not None and not isinstance(_x44, m2kcal.M2KSessionExpired))
 
 print("\n全部通過 ✅")

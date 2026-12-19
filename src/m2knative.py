@@ -17,7 +17,7 @@ import json
 import re
 
 import m2kcal
-from m2kcal import M2KError, TW_TZ
+from m2kcal import M2KError, M2KSessionExpired, TW_TZ
 
 CALSRV = "/cgi-bin/cal/calsrv"
 TZ = "Asia/Taipei"
@@ -451,7 +451,7 @@ class Calsrv:
                     self.cookie = fresh
                     continue
             if gone:
-                raise M2KError("webmail session 已過期（重新登入後仍失敗），這次沒有寫入行事曆。")
+                raise M2KSessionExpired("webmail session 已過期（重新登入後仍失敗），這次沒有寫入行事曆。")
             if not isinstance(data, dict):
                 raise Unclear(f"webmail 行事曆回應異常（HTTP {code}）：{_UNCLEAR_HINT}。")
             rc = str(data.get("rspCode") if data.get("rspCode") is not None else 0)

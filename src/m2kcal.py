@@ -108,6 +108,15 @@ class M2KNotFound(M2KError):
     """要的東西確定不存在（上游回 404），不是讀取失敗。刪除後的確認靠這個分辨。"""
 
 
+class M2KSessionExpired(M2KError):
+    """webmail session（Cookie）失效或被閘門／存取規則擋下。自動換來的 session 可以重換一次再試。
+    呼叫端用類別判斷要不要重換，不看訊息文字（以前靠訊息含「過期」二字，改個措辭就會讓重換失效）。"""
+
+
+class M2KNoAccount(M2KError):
+    """排程端點說查無此帳號（rspCode -102 且沒有 rspMsg，實測）。只有這個才代表位址真的不存在。"""
+
+
 class M2KAuthRejected(M2KError):
     """上游明確拒絕了這組帳密（HTTP 401）。呼叫端據此中止後續逐一查詢，別再多送錯誤密碼。
     訊息自帶恢復方式，呼叫端可直接回給使用者。"""
@@ -1596,13 +1605,13 @@ NO_COOKIE_HINT = ("查他人行事曆需要 webmail 登入狀態（排程端點�
 def _gate_rejected(code):
     """HTTP 3xx＝請求被 SSO 閘門導去登入：Cookie 缺 _oauth2_proxy* 或閘門 session 已失效。
     HTTP 401/403＝被存取規則擋下：Cookie 失效，或這台伺服器的來源 IP 被擋。
-    回 M2KError，否則 None。訊息含「過期」：自動換來的 session 失效時，_others_schedule 會據此重新登入一次
+    回 M2KSessionExpired，否則 None。自動換來的 session 失效時，_others_schedule 會據此重新登入一次
     （與舊行為一致；登入失敗有 120 秒負快取，重登過不了閘門也不會一直送密碼）。"""
     if code in (401, 403):
-        return M2KError(f"webmail 拒絕了請求（HTTP {code}）：Cookie 失效或過期，或這台伺服器的來源 IP／存取規則被擋。"
+        return M2KSessionExpired(f"webmail 拒絕了請求（HTTP {code}）：Cookie 失效或過期，或這台伺服器的來源 IP／存取規則被擋。"
                         "同一組 Cookie 在瀏覽器查得到、這裡不行，就偏向來源 IP 被擋。")
     if 300 <= code < 400:
-        return M2KError(f"webmail 的 SSO 閘門沒接受這組 Cookie（HTTP {code}，導向登入）。"
+        return M2KSessionExpired(f"webmail 的 SSO 閘門沒接受這組 Cookie（HTTP {code}，導向登入）。"
                         "多半是缺 _oauth2_proxy_* 或閘門 session 已失效、過期；" + COOKIE_HOWTO + "。")
     return None
 
@@ -1650,11 +1659,13 @@ def parse_schedule(data, who):
     import json
     code = int(data.get("rspCode") or 0)
     if code == -100:   # Invalid Session（實測）：cookie 壞了或過期
-        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie"
+        raise M2KSessionExpired("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie"
                        "（要含 _oauth2_proxy_*；沒有 SSO 閘門的環境才需要 key=）。")
     if code == -102:   # 實測：查無帳號時 rspMsg 為空；路徑打錯時 rspMsg 是 "unknown request."
         msg = (data.get("rspMsg") or "").strip()
-        raise M2KError(f"查無此帳號：{who}" if not msg else f"排程端點拒絕請求（{msg}）")
+        if not msg:
+            raise M2KNoAccount(f"查無此帳號：{who}")
+        raise M2KError(f"排程端點拒絕請求（{msg}）")
     if code != 0:
         raise M2KError(f"排程端點回 rspCode {code} {data.get('rspMsg') or ''}".rstrip())
     w = who.strip().lower()
@@ -1889,11 +1900,11 @@ def fetch_schedule(cookie, email, s, e):
     if gate:
         raise gate
     if code != 200 or "json" not in ctype.lower():
-        raise M2KError(f"webmail Cookie 無效或已過期（HTTP {code}），請從已登入的瀏覽器重新複製。")
+        raise M2KSessionExpired(f"webmail Cookie 無效或已過期（HTTP {code}），請從已登入的瀏覽器重新複製。")
     try:
         data = json.loads(text)
     except ValueError:
-        raise M2KError("排程端點回應不是 JSON，Cookie 可能已過期。")
+        raise M2KSessionExpired("排程端點回應不是 JSON，Cookie 可能已過期。")
     return parse_schedule(data, email)
 
 
@@ -1922,17 +1933,17 @@ def _feeds_json(cookie, path, params=None):
     try:
         code, ctype, text = _feeds_get(cookie.strip(), path, params)
     except requests.RequestException as err:
-        # 轉成 M2KError：一次查好幾間時只算那一間查不到（訊息不可含「過期」，否則會被當成 session 失效去重換）
+        # 轉成 M2KError（不是 M2KSessionExpired）：一次查好幾間時只算那一間查不到，也不去重換 session
         raise M2KError(f"連線 webmail 行事曆失敗或逾時（{err}）")
     gate = _gate_rejected(code)
     if gate:
         raise gate
     if code != 200 or "json" not in ctype.lower():
-        raise M2KError(f"webmail Cookie 無效或已過期（HTTP {code}），請從已登入的瀏覽器重新複製。")
+        raise M2KSessionExpired(f"webmail Cookie 無效或已過期（HTTP {code}），請從已登入的瀏覽器重新複製。")
     try:
         return json.loads(text)
     except ValueError:
-        raise M2KError("行事曆回應不是 JSON，Cookie 可能已過期。")
+        raise M2KSessionExpired("行事曆回應不是 JSON，Cookie 可能已過期。")
 
 
 def public_calendars(cookie):
@@ -1940,7 +1951,7 @@ def public_calendars(cookie):
     data = _feeds_json(cookie, PUBLIC_FEEDS)
     code = int(data.get("rspCode") or 0)
     if code == -100:
-        raise M2KError("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie"
+        raise M2KSessionExpired("webmail Cookie 無效或已過期，請從已登入的瀏覽器重新複製整串 Cookie"
                        "（要含 _oauth2_proxy_*；沒有 SSO 閘門的環境才需要 key=）。")
     if code != 0:
         raise M2KError(f"公用行事曆清單回 rspCode {code} {data.get('rspMsg') or ''}".rstrip())

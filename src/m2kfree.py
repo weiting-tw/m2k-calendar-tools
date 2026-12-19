@@ -162,7 +162,7 @@ def live_busy_source(auth, *, cookie="", refresh_cookie=None, calendar=None):
                         m2kcal.fetch_schedule(cur, em, start, end))
                 except m2kcal.M2KError as err:
                     # session 過期且拿得到新的 → 重換一次再試這人
-                    if refresh_cookie and not relogged and "過期" in str(err):
+                    if refresh_cookie and not relogged and isinstance(err, m2kcal.M2KSessionExpired):
                         relogged = True
                         fresh = (refresh_cookie() or "").strip()
                         if fresh and fresh != cur:
@@ -173,7 +173,7 @@ def live_busy_source(auth, *, cookie="", refresh_cookie=None, calendar=None):
                                 continue
                             except m2kcal.M2KError as err2:
                                 err = err2
-                    unavailable[em] = (NO_ACCOUNT if "查無此帳號" in str(err)
+                    unavailable[em] = (NO_ACCOUNT if isinstance(err, m2kcal.M2KNoAccount)
                                        else LOOKUP_FAILED)
                 except Exception:
                     unavailable[em] = LOOKUP_FAILED
