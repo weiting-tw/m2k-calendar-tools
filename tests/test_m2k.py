@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 import _offline  # noqa: F401  擋掉對外連線，漏 stub 時整支失敗（見 tests/_offline.py）
 os.environ["M2K_GATE_COOKIE_FILE"] = "/nonexistent/gate-cookie"     # 共用閘門 cookie 檔：預設不存在，各測試自己指定
 import m2kcal
+import m2k_webmail   # 排程端點與公用行事曆的網路呼叫（_sched_get、_feeds_get）在這裡換
 import m2kfree
 import m2kgroup
 
@@ -655,7 +656,7 @@ _calls = []
 def _fake_get(cookie, email, st, et):
     _calls.append((cookie, email, st, et))
     return 410, "text/html", "<html>410</html>"
-_orig_get = m2kcal._sched_get; m2kcal._sched_get = _fake_get
+_orig_get = m2k_webmail._sched_get; m2k_webmail._sched_get = _fake_get
 try:
     _r = False
     try: m2kcal.fetch_schedule(" ck=1 ", "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
@@ -663,20 +664,20 @@ try:
     check("fetch_schedule 被 nginx 410/回 HTML → 明講 Cookie 無效", _r)
     check("fetch_schedule 會 strip cookie，naive 時間視為台北換成 epoch",
           _calls[0][0] == "ck=1" and _calls[0][2] == 1789920000 and _calls[0][3] == 1790006400)
-    m2kcal._sched_get = lambda c, e, st, et: (200, "application/json; charset=utf-8", "{\"rspCode\":0,\"instances\":[]}")
+    m2k_webmail._sched_get = lambda c, e, st, et: (200, "application/json; charset=utf-8", "{\"rspCode\":0,\"instances\":[]}")
     check("fetch_schedule 正常 JSON → 空清單", m2kcal.fetch_schedule("ck", "a@example.com",
           dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22)) == [])
 finally:
-    m2kcal._sched_get = _orig_get
+    m2k_webmail._sched_get = _orig_get
 
 # SSO 閘門（oauth2-proxy）：整串 Cookie 要原樣送出；被導去登入要講是閘門、教人複製整串
 _gate_cookie = "key=K1; _oauth2_proxy_0=A; _oauth2_proxy_1=B; dtSa=-"
 _sent = []
-m2kcal._sched_get = lambda c, e, st, et: (_sent.append(c), (200, "application/json", "{\"rspCode\":0,\"instances\":[]}"))[1]
+m2k_webmail._sched_get = lambda c, e, st, et: (_sent.append(c), (200, "application/json", "{\"rspCode\":0,\"instances\":[]}"))[1]
 try:
     m2kcal.fetch_schedule("  " + _gate_cookie + " ", "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
     check("fetch_schedule 整串 Cookie（含 _oauth2_proxy_0/_1）原樣送出，不裁成只剩 key", _sent == [_gate_cookie])
-    m2kcal._sched_get = lambda c, e, st, et: (302, "text/html", "<html>302 Found</html>")
+    m2k_webmail._sched_get = lambda c, e, st, et: (302, "text/html", "<html>302 Found</html>")
     _msg, _exc = "", None
     try: m2kcal.fetch_schedule(_gate_cookie, "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
     except m2kcal.M2KError as e: _msg, _exc = str(e), e
@@ -684,21 +685,21 @@ try:
           "SSO" in _msg and "302" in _msg and "_oauth2_proxy" in _msg)
     check("302 閘門 → M2KSessionExpired：讓自動換來的 session 失效時，讀取路徑照舊重登一次",
           isinstance(_exc, m2kcal.M2KSessionExpired))
-    m2kcal._sched_get = lambda c, e, st, et: (403, "text/html", "<html>403</html>")
+    m2k_webmail._sched_get = lambda c, e, st, et: (403, "text/html", "<html>403</html>")
     _msg3, _exc3 = "", None
     try: m2kcal.fetch_schedule(_gate_cookie, "a@example.com", dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))
     except m2kcal.M2KError as e: _msg3, _exc3 = str(e), e
     check("fetch_schedule 被 403 擋 → 點名來源 IP 可能被擋，且是 M2KSessionExpired 讓讀取路徑照舊重登一次",
           "IP" in _msg3 and "403" in _msg3 and isinstance(_exc3, m2kcal.M2KSessionExpired))
-    _orig_feeds = m2kcal._feeds_get
-    m2kcal._feeds_get = lambda c, p, params=None: (302, "text/html", "")
+    _orig_feeds = m2k_webmail._feeds_get
+    m2k_webmail._feeds_get = lambda c, p, params=None: (302, "text/html", "")
     _msg2 = ""
     try: m2kcal.public_calendars(_gate_cookie)
     except m2kcal.M2KError as e: _msg2 = str(e)
-    finally: m2kcal._feeds_get = _orig_feeds
+    finally: m2k_webmail._feeds_get = _orig_feeds
     check("公用行事曆被 302 導去登入 → 同樣講是 SSO 閘門", "SSO" in _msg2 and "_oauth2_proxy" in _msg2)
 finally:
-    m2kcal._sched_get = _orig_get
+    m2k_webmail._sched_get = _orig_get
 check("沒 Cookie 的提示不再說「只有 key 是必要」，改教複製整串並點名 _oauth2_proxy",
       "_oauth2_proxy" in m2kcal.NO_COOKIE_HINT and "只有 key 是必要" not in m2kcal.NO_COOKIE_HINT)
 
@@ -1109,15 +1110,15 @@ _rsm = m2kcal.render_schedule({"x@example.com": m2kcal.parse_schedule({"rspCode"
     {**_allday_inst, "dend": "2026/10/03"}]}, "x@example.com")})
 check("排程全天：跨多天的全天事件列出起訖（最後一天是 dend 前一天）", "全天 10/01–10/02" in _rsm)
 import json as _json_mod
-_saved_fs = (m2kcal.connect, m2kcal._sched_get)
+_saved_fs = (m2kcal.connect, m2k_webmail._sched_get)
 m2kcal.connect = lambda auth: object()
-m2kcal._sched_get = lambda c, e, st, et: (200, "application/json", _json_mod.dumps(_allday_sched))
+m2k_webmail._sched_get = lambda c, e, st, et: (200, "application/json", _json_mod.dumps(_allday_sched))
 try:
     _fr = m2kfree.common_free_slots(["x@example.com"], dt.datetime(2026, 10, 1), dt.datetime(2026, 10, 3),
                                     busy_source=m2kfree.live_busy_source(("u", "me@example.com", "pw"),
                                                                          cookie="key=T"))
 finally:
-    m2kcal.connect, m2kcal._sched_get = _saved_fs
+    m2kcal.connect, m2k_webmail._sched_get = _saved_fs
 check("排程全天：全天請假那天不算他有空（只會出現在「少他一人」的次佳解）",
       any(s.date() == dt.date(2026, 10, 2) and not m for s, _e, m in _fr["slots"])
       and all(m == ["x@example.com"] for s, _e, m in _fr["slots"] if s.date() == dt.date(2026, 10, 1)))
@@ -2408,8 +2409,8 @@ def _fake_feeds(cookie, path, params=None):
             return 200, "application/json", _json_mod.dumps({"rspCode": 0, "instances": inst})
     return 200, "application/json", '{"rspCode":-102,"rspMsg":"","instances":null}'
 
-_saved_feeds = m2kcal._feeds_get
-m2kcal._feeds_get = _fake_feeds
+_saved_feeds = m2k_webmail._feeds_get
+m2k_webmail._feeds_get = _fake_feeds
 try:
     _pc = m2kcal.public_calendars(" key=K ")
     check("public_calendars 回 id 與名稱、保持伺服器順序",
@@ -2438,7 +2439,7 @@ try:
 
     for _resp, _why in (((200, "application/json", '{"rspCode":-100,"rspMsg":"Invalid Session"}'), "rspCode -100"),
                         ((410, "text/html", "<html>gone</html>"), "nginx 410/HTML")):
-        m2kcal._feeds_get = lambda c, p, params=None, _r=_resp: _r
+        m2k_webmail._feeds_get = lambda c, p, params=None, _r=_resp: _r
         for _call in (lambda: m2kcal.public_calendars("key=K"),
                       lambda: m2kcal.fetch_public("key=K", "r1@example.com",
                                                   dt.datetime(2026, 9, 21), dt.datetime(2026, 9, 22))):
@@ -2446,12 +2447,12 @@ try:
             except m2kcal.M2KError as _err: _exc = _err
             check(f"公用行事曆 session 失效（{_why}）→ M2KSessionExpired（呼叫端靠它重換）",
                   isinstance(_exc, m2kcal.M2KSessionExpired) and "過期" in str(_exc))
-    m2kcal._feeds_get = _fake_feeds
+    m2k_webmail._feeds_get = _fake_feeds
     try: m2kcal.public_calendars(""); _msg = ""
     except m2kcal.M2KError as _err: _msg = str(_err)
     check("public_calendars 沒 cookie → 說明怎麼提供", "Cookie" in _msg)
 finally:
-    m2kcal._feeds_get = _saved_feeds
+    m2k_webmail._feeds_get = _saved_feeds
 
 _mp, _miss = m2kcal.match_public(_pc, ["大會議室"])
 check("match_public 部分名稱 → 命中含該字的", [c["id"] for c in _mp] == ["r1@example.com"] and _miss == [])
@@ -2464,7 +2465,7 @@ _mp, _ = m2kcal.match_public(
 check("match_public 名稱完全相同時只取那一本，不連帶包含它的", [c["id"] for c in _mp] == ["x1@example.com"])
 
 if srv:
-    _saved_rs = (m2kcal._feeds_get, srv._cookie, m2kcal.connect, m2kcal.MAX_SCHED_PEOPLE)
+    _saved_rs = (m2k_webmail._feeds_get, srv._cookie, m2kcal.connect, m2kcal.MAX_SCHED_PEOPLE)
     _ck_calls = []
     def _fake_cookie(ctx, force=False):
         _ck_calls.append(force)
@@ -2473,7 +2474,7 @@ if srv:
     def _no_caldav(*a, **k):
         _caldav_hits.append(a)
         raise m2kcal.M2KError("會議室空檔不該去查自己的 CalDAV")
-    m2kcal._feeds_get = _fake_feeds
+    m2k_webmail._feeds_get = _fake_feeds
     srv._cookie = _fake_cookie
     m2kcal.connect = _no_caldav
     try:
@@ -2511,11 +2512,11 @@ if srv:
             if "r2@example.com" in path:
                 raise _rq.exceptions.ReadTimeout("read timed out")
             return _fake_feeds(cookie, path, params)
-        m2kcal._feeds_get = _feeds_timeout
+        m2k_webmail._feeds_get = _feeds_timeout
         _rt = srv.find_room_slots(["3F"], start="2026-09-21", days=1)
         check("find_room_slots 某間連線逾時 → 那間帶原因、其他間照列",
               "10:00–13:00" in _rt and "3F 小會議室(4人)\n   ⚠ 查不到" in _rt and "逾時" in _rt)
-        m2kcal._feeds_get = _fake_feeds
+        m2k_webmail._feeds_get = _fake_feeds
 
         m2kcal.MAX_SCHED_PEOPLE = 1
         _rd = srv.find_room_slots(["3F"], start="2026-09-21", days=1)
@@ -2530,7 +2531,7 @@ if srv:
                 _expired["n"] += 1
                 return 200, "application/json", '{"rspCode":-100,"rspMsg":"Invalid Session"}'
             return _fake_feeds(cookie, path, params)
-        m2kcal._feeds_get = _feeds_expire_once
+        m2k_webmail._feeds_get = _feeds_expire_once
         _ck_calls.clear()
         _re = srv.find_room_slots(["大會議室"], start="2026-09-21", days=1, ctx=object())
         check("find_room_slots session 過期 → 重換 cookie 一次後成功",
@@ -2540,7 +2541,7 @@ if srv:
         check("find_room_slots 拿不到 webmail session → 錯誤說明",
               srv.find_room_slots(["3F"]).startswith("錯誤："))
     finally:
-        m2kcal._feeds_get, srv._cookie, m2kcal.connect, m2kcal.MAX_SCHED_PEOPLE = _saved_rs
+        m2k_webmail._feeds_get, srv._cookie, m2kcal.connect, m2kcal.MAX_SCHED_PEOPLE = _saved_rs
 
 # ---------- 憑證失效保護：上游連續 401 的帳密停送，其他人不受影響 ----------
 import io as _io, contextlib as _ctxlib, types as _types, time
@@ -5514,13 +5515,13 @@ _e44 = m2kcal.M2KError("帳號設定已過期，請洽管理者")     # 訊息�
 check("一般 M2KError 就算訊息有「過期」也不是 session 失效", not isinstance(_e44, m2kcal.M2KSessionExpired))
 check("M2KSessionExpired、M2KNoAccount 都是 M2KError（既有的 except M2KError 照樣接得住）",
       issubclass(m2kcal.M2KSessionExpired, m2kcal.M2KError) and issubclass(m2kcal.M2KNoAccount, m2kcal.M2KError))
-_ff44 = m2kcal._feeds_get
-m2kcal._feeds_get = lambda c, p, params=None: (_ for _ in ()).throw(__import__("requests").ConnectionError("reset"))
+_ff44 = m2k_webmail._feeds_get
+m2k_webmail._feeds_get = lambda c, p, params=None: (_ for _ in ()).throw(__import__("requests").ConnectionError("reset"))
 try:
     try: m2kcal.public_calendars("key=K"); _x44 = None
     except m2kcal.M2KError as _e: _x44 = _e
 finally:
-    m2kcal._feeds_get = _ff44
+    m2k_webmail._feeds_get = _ff44
 check("公用行事曆連線失敗 → 一般 M2KError，不當成 session 失效去重換",
       _x44 is not None and not isinstance(_x44, m2kcal.M2KSessionExpired))
 

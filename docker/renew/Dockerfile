@@ -23,9 +23,9 @@ RUN apt-get update && apt-get upgrade -y \
  && apt-get clean && rm -rf /var/lib/apt/lists/*
 
 # gate_cookie_lib 的 pick_gate／gate_expiry 要跟主服務用同一套 gate_cookie() 格式驗證，
-# 不要各自長出一份不一致的規則；m2kcal.py 頂層只 import 標準函式庫與它拆出去的 m2k_core／m2k_ics／m2k_render
-# （同樣只用標準函式庫），四個檔都要一起 COPY，拉進來不會多裝別的套件
-COPY src/m2kcal.py src/m2k_core.py src/m2k_ics.py src/m2k_render.py src/
+# 不要各自長出一份不一致的規則；m2kcal.py 頂層只 import 標準函式庫與它拆出去的 m2k_*.py
+# （同樣只用標準函式庫），這幾個檔都要一起 COPY，拉進來不會多裝別的套件
+COPY src/m2kcal.py src/m2k_core.py src/m2k_ics.py src/m2k_render.py src/m2k_guard.py src/m2k_webmail.py src/
 COPY scripts/gate_cookie_lib.py scripts/secret_seal.py scripts/atomic_file.py scripts/totp.py \
      scripts/auto_renew_gate_cookie.py scripts/
 
