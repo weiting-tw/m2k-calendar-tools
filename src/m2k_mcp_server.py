@@ -1192,18 +1192,21 @@ def delete_event(uid: str, occurrence: str = "", ctx: Context = None) -> str:
             try:
                 m2kcal.find_event_by_uid(cal, uid)
                 return f"錯誤：刪除「{title}」後事件仍存在，請稍後重試或到 webmail 確認。"
-            except m2kcal.M2KError:
+            except m2kcal.M2KNotFound:
                 result = f"已刪除會議：「{title}」。"
-                # 誤刪救援：Mail2000 沒有垃圾桶，刪除前原文留在對話裡才有得救
-                if len(backup) <= 6000:
-                    result += ("\n（誤刪救援）刪除前的事件原文如下，"
-                               "若要復原請把這段 ICS 交給我重建"
-                               + ("（注意：用 book 重建會重新寄邀請給所有人）"
-                                  if has_attendees and mine else "")
-                               + "：\n" + backup)
-                else:
-                    result += ("\n（事件內容過長未附備份；若誤刪可從寄件備份/"
-                               "收件匣的邀請信找回）")
+            except m2kcal.M2KError as verr:
+                # 刪除已經送出，只是確認時讀不到：不能說失敗，也不能丟掉下面的備份
+                result = f"已送出刪除「{title}」，但確認時讀取失敗（{verr}），請到 webmail 確認是否已刪除。"
+            # 誤刪救援：Mail2000 沒有垃圾桶，刪除前原文留在對話裡才有得救
+            if len(backup) <= 6000:
+                result += ("\n（誤刪救援）刪除前的事件原文如下，"
+                           "若要復原請把這段 ICS 交給我重建"
+                           + ("（注意：用 book 重建會重新寄邀請給所有人）"
+                              if has_attendees and mine else "")
+                           + "：\n" + backup)
+            else:
+                result += ("\n（事件內容過長未附備份；若誤刪可從寄件備份/"
+                           "收件匣的邀請信找回）")
     except m2kcal.M2KError as err:
         return f"錯誤：{err}"
     if not mine:

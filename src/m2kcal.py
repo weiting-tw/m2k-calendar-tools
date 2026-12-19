@@ -104,6 +104,10 @@ class M2KError(Exception):
 AUTH_REJECTED_HINT = "請到 webmail 確認應用程式專用密碼，並重新連接 connector。"
 
 
+class M2KNotFound(M2KError):
+    """要的東西確定不存在（上游回 404），不是讀取失敗。刪除後的確認靠這個分辨。"""
+
+
 class M2KAuthRejected(M2KError):
     """上游明確拒絕了這組帳密（HTTP 401）。呼叫端據此中止後續逐一查詢，別再多送錯誤密碼。
     訊息自帶恢復方式，呼叫端可直接回給使用者。"""
@@ -212,7 +216,7 @@ _NO_RETRY = ("401", "403", "unauthorized", "forbidden", "authentication")
 def retry_read(fn, *, tries=None, what=""):
     """重試冪等讀取。回傳 fn() 的結果；全部失敗則丟最後一個例外。
     認證類錯誤不重試。延遲用指數退避（0.4s、0.8s…）。"""
-    tries = tries or RETRY_TRIES
+    tries = max(1, tries or RETRY_TRIES)     # M2K_RETRY_TRIES=0 也至少試一次（否則 range(0) 會 raise None）
     last = None
     for i in range(tries):
         try:
@@ -553,6 +557,10 @@ def _event_rows(events):
     rows = []
     for ev in events:
         c = ev.icalendar_component
+        if c.get("dtstart") is None:
+            # 一筆壞資料不該讓整個列表（agenda、list、busy_from_shared）都失敗
+            note(f"有事件缺開始時間，已略過（{c.get('summary') or c.get('uid') or '無標題'}）")
+            continue
         s = c.get("dtstart").dt
         e = c.get("dtend").dt if c.get("dtend") else None
         atts = []
@@ -1982,7 +1990,10 @@ def schedule_events_json(events, who):
     out = []
     for i, ev in enumerate(events or []):
         s0, e0 = ev["start"], ev["end"]
-        allday = (s0.hour == s0.minute == 0 and e0.hour == e0.minute == 0 and e0 > s0)
+        # parse_schedule 已依排程端點的全天旗標算好；沒有這個欄位（舊呼叫端）才用時間猜。
+        # 只用時間猜的話，00:00 到隔天 00:00 的一般會議也會被當成全天
+        allday = ev["allday"] if "allday" in ev else (
+            s0.hour == s0.minute == 0 and e0.hour == e0.minute == 0 and e0 > s0)
         fmt = "%Y-%m-%d" if allday else "%Y-%m-%d %H:%M"
         partstat = _STATUS_PARTSTAT.get(ev.get("status", ""))
         out.append({
@@ -2235,11 +2246,21 @@ def send_invite(user, pwd, to, subject, body, ics_text, host=None):
 
 
 def find_event_by_uid(cal, uid):
-    """依 UID 取回既有事件（uid 見 agenda/list 輸出的 id: 欄位）。"""
+    """依 UID 取回既有事件（uid 見 agenda/list 輸出的 id: 欄位）。
+    只有「真的沒有」才說找不到、也不重試；連線、權限等錯誤照實說原因（以前一律說找不到，
+    使用者會去懷疑 id，而不是網路或帳密）。"""
+    def get():
+        try:
+            return cal.event_by_uid(uid)
+        except _not_found_error():
+            return None
     try:
-        return retry_read(lambda: cal.event_by_uid(uid), what=f"event_by_uid {uid}")
-    except Exception:
-        raise M2KError(f"找不到 id 為 {uid} 的事件。請先用 agenda/list 查出正確的 id。")
+        ev = retry_read(get, what=f"event_by_uid {uid}")
+    except Exception as err:
+        raise M2KError(f"讀取 id 為 {uid} 的事件失敗（{type(err).__name__}: {err}）") from err
+    if ev is None:
+        raise M2KNotFound(f"找不到 id 為 {uid} 的事件。請先用 agenda/list 查出正確的 id。")
+    return ev
 
 
 def search_events(cal, **kw):

@@ -2200,6 +2200,25 @@ if srv:
         _fk.seed(m2knative.new_form("週會", _t0, _t1, attendees=["user_a@example.com"]), "bye@example.com")
         _d2 = srv.delete_event("bye@example.com")
         check("delete_event 救援文字：提醒用 book 重建會重新寄邀請給所有人", "重新寄邀請" in _d2)
+        # 刪除已送出、但確認時讀取失敗（不是 404）：不能說「已刪除」，也不能當錯誤丟掉備份
+        _fk.seed(m2knative.new_form("確認讀不到", _t0, _t1), "verify-fail@example.com")
+        _ebu_ok = _NativeBackedCal2.event_by_uid
+
+        def _ebu_gone_then_fail(self, uid):
+            if not any(v["uid"] == uid for v in _fk.events.values()):
+                raise ConnectionError("connection reset by peer")
+            return _cal_from(_fk, uid)
+        _NativeBackedCal2.event_by_uid = _ebu_gone_then_fail
+        _delay_ok = m2kcal.RETRY_BASE_DELAY
+        m2kcal.RETRY_BASE_DELAY = 0
+        try:
+            _d3 = srv.delete_event("verify-fail@example.com")
+        finally:
+            _NativeBackedCal2.event_by_uid = _ebu_ok
+            m2kcal.RETRY_BASE_DELAY = _delay_ok
+        check("delete_event 確認時讀取失敗：說已送出刪除並帶原因，仍附刪除前原文",
+              _d3.startswith("已送出刪除") and "connection reset" in _d3
+              and "已刪除會議" not in _d3 and "BEGIN:VCALENDAR" in _d3)
         _sid = _fk.seed(m2knative.new_form("只剩一次", _t0, _t1, rrule="FREQ=WEEKLY;COUNT=1"), "last@example.com")
         _u2 = srv.update_event("last@example.com", occurrence="2026-10-06 14:00", location="改")
         check("update_event occurrence 只剩一次：說明等同修改整筆、id 不變",
@@ -5414,5 +5433,72 @@ if srv:
     check("快取 key 含密碼：信件往來聯絡人也不共用", ("imap", _bad42) in _calls42)
     check("快取 key 含密碼：部門群組也不共用", ("dir", _bad42) in _calls42 and _g_other42 == [])
     check("快取 key 含密碼：同帳號同密碼再查仍走快取，不重查上游", _same_hit42)
+
+# 43) review 找到的小 bug
+# a) 缺 DTSTART 的事件：略過並記一筆，不讓整個列表失敗
+_nodt43 = "\r\n".join(["BEGIN:VCALENDAR", "BEGIN:VEVENT", "UID:U43", "SUMMARY:壞資料",
+                        "END:VEVENT", "END:VCALENDAR"])
+m2kcal.clear_notes()
+try:
+    _rows43 = m2kcal.events_json([_fake(_nodt43), _fake(timed)])
+    _err43 = None
+except Exception as _e:
+    _rows43, _err43 = [], _e
+_notes43 = m2kcal.take_notes()
+check("缺開始時間的事件：其他事件照列，不丟例外", _err43 is None and len(_rows43) == 1)
+check("缺開始時間的事件：有說略過了哪一筆", any("缺開始時間" in n and "壞資料" in n for n in _notes43))
+
+# b) 排程事件轉 UI：以 parse_schedule 算好的 allday 為準，00:00–隔天 00:00 的一般會議不是全天
+_mid43 = m2kcal.schedule_events_json([
+    {"start": dt.datetime(2026, 9, 22, 0, 0), "end": dt.datetime(2026, 9, 23, 0, 0), "allday": False,
+     "summary": "跨夜值班", "organizer": "", "status": "自建", "busy": True},
+    {"start": dt.datetime(2026, 9, 24, 0, 0), "end": dt.datetime(2026, 9, 25, 0, 0), "allday": True,
+     "summary": "休假", "organizer": "", "status": "自建", "busy": True}], "x@example.com")
+check("排程事件轉 UI：allday=False 的 00:00–00:00 照時間顯示",
+      _mid43[0]["allday"] is False and _mid43[0]["start"] == "2026-09-22 00:00")
+check("排程事件轉 UI：allday=True 照全天", _mid43[1]["allday"] is True and _mid43[1]["start"] == "2026-09-24")
+
+# c) find_event_by_uid：真的沒有 → M2KNotFound、不重試；其他錯誤照實說，不說「找不到」
+_delay43 = m2kcal.RETRY_BASE_DELAY
+m2kcal.RETRY_BASE_DELAY = 0
+_n43 = [0]
+class _Cal43:
+    def __init__(self, exc): self.exc = exc
+    def event_by_uid(self, uid):
+        _n43[0] += 1
+        raise self.exc
+try:
+    try:
+        m2kcal.find_event_by_uid(_Cal43(m2kcal._not_found_error()("404")), "nope")
+        _k43 = None
+    except m2kcal.M2KError as _e:
+        _k43 = _e
+    check("find_event_by_uid 不存在：M2KNotFound、說找不到、只查一次",
+          isinstance(_k43, m2kcal.M2KNotFound) and "找不到" in str(_k43) and _n43[0] == 1)
+    _n43[0] = 0
+    try:
+        m2kcal.find_event_by_uid(_Cal43(ConnectionError("connection reset by peer")), "u1")
+        _k43 = None
+    except m2kcal.M2KError as _e:
+        _k43 = _e
+    check("find_event_by_uid 連線錯誤：不是 M2KNotFound、帶出真正原因、有重試",
+          _k43 is not None and not isinstance(_k43, m2kcal.M2KNotFound)
+          and "connection reset" in str(_k43) and "找不到" not in str(_k43) and _n43[0] == m2kcal.RETRY_TRIES)
+finally:
+    m2kcal.RETRY_BASE_DELAY = _delay43
+
+# d) retry_read：重試次數設成 0 時至少試一次，失敗丟原本的例外（不是 raise None 的 TypeError）
+_tries43 = m2kcal.RETRY_TRIES
+m2kcal.RETRY_TRIES = 0
+try:
+    check("retry_read 次數 0：照樣執行一次", m2kcal.retry_read(lambda: "ok") == "ok")
+    try:
+        m2kcal.retry_read(lambda: (_ for _ in ()).throw(ValueError("boom")))
+        _k43 = None
+    except Exception as _e:
+        _k43 = _e
+    check("retry_read 次數 0：失敗丟原本的例外", isinstance(_k43, ValueError))
+finally:
+    m2kcal.RETRY_TRIES = _tries43
 
 print("\n全部通過 ✅")
