@@ -770,14 +770,21 @@ def respond_event(uid: str, response: str, notify: bool = False,
     return out
 
 
-# 聯絡人快取：掃一年行事曆要幾秒，依使用者 email 快取 15 分鐘
-_CONTACTS_CACHE: dict[str, tuple[float, dict]] = {}
+# 聯絡人快取：掃一年行事曆要幾秒，依使用者（帳號＋密碼指紋，見 _user_key）快取 15 分鐘
+_CONTACTS_CACHE: dict[tuple, tuple[float, dict]] = {}
 _CONTACTS_TTL = 900
 _CACHE_MAX_USERS = 300       # 快取淘汰：先清過期，仍超過就淘汰最舊（防長期記憶體累積）
 # tool 現在跑在 worker thread（見 _offload），快取成了共享可變狀態。
 # 單一 dict 讀寫在 CPython 是原子的，所以 .get()/[]= 不必鎖；
 # _cache_put 的「遍歷後刪除」是複合操作，會與其他 thread 打架，必須鎖。
 _CACHE_LOCK = threading.Lock()
+
+
+def _user_key(auth) -> tuple:
+    """依使用者快取時的 key：帳號＋密碼指紋（同 m2kcal.session_cookie）。
+    HTTP 模式的帳密來自每個請求、伺服器自己不驗，要連上游才知道對不對；
+    快取命中就不會連上游，所以 key 只用帳號的話，帳號對、密碼錯也會拿到快取。"""
+    return m2kcal._cred_key(auth[1], auth[2])
 
 
 def _cache_put(cache: dict, key, value) -> None:
@@ -792,20 +799,20 @@ def _cache_put(cache: dict, key, value) -> None:
 
 # 信件往來聯絡人池：一次抓最近信件的 header 建池、依使用者快取
 #（Mail2000 IMAP SEARCH 無索引，不能按查詢即時搜，見 imap_recent_contacts）
-_MAIL_CACHE: dict[str, tuple[float, dict]] = {}
+_MAIL_CACHE: dict[tuple, tuple[float, dict]] = {}
 
 
 def _mail_contacts(auth) -> dict:
     """用使用者自己的憑證抓自己信箱的最近聯絡人池。
     共用部署天生每人隔離、零設定；失敗（IMAP 關閉等）回空 dict。"""
-    hit = _MAIL_CACHE.get(auth[1])
+    hit = _MAIL_CACHE.get(_user_key(auth))
     if hit and time.time() - hit[0] < _CONTACTS_TTL:
         return hit[1]
     try:
         found = m2kcal.imap_recent_contacts(auth[1], auth[2])
     except Exception:
         found = {}
-    _cache_put(_MAIL_CACHE, auth[1], found)
+    _cache_put(_MAIL_CACHE, _user_key(auth), found)
     return found
 
 # （選配）靜態公司通訊錄檔：M2K_DIRECTORY_FILE 指向 webmail 匯出的
@@ -839,7 +846,7 @@ def find_person(names: list[str], ctx: Context = None) -> str:
     names 可一次查多個名字。"""
     try:
         auth = _auth(ctx) or m2kcal.creds()
-        key = auth[1]
+        key = _user_key(auth)
         hit = _CONTACTS_CACHE.get(key)
         if hit and time.time() - hit[0] < _CONTACTS_TTL:
             contacts = hit[1]
@@ -889,8 +896,8 @@ def find_person(names: list[str], ctx: Context = None) -> str:
     return "\n".join(lines)
 
 
-_GROUPS_CACHE: dict[str, tuple[float, list]] = {}
-_DIRGROUPS_CACHE: dict[str, tuple[float, list]] = {}
+_GROUPS_CACHE: dict[tuple, tuple[float, list]] = {}
+_DIRGROUPS_CACHE: dict[tuple, tuple[float, list]] = {}
 
 
 def _group_mailbox_paths(auth) -> dict:
@@ -976,7 +983,7 @@ def _vet_note(auth, attendees, gate="") -> tuple[list[str], list[str]]:
 
 def _dir_groups(auth):
     """公司通訊錄部門群組（CardDAV，app-password），依使用者快取。"""
-    key = auth[1]
+    key = _user_key(auth)
     hit = _DIRGROUPS_CACHE.get(key)
     if hit and time.time() - hit[0] < _CONTACTS_TTL:
         return hit[1]
@@ -1071,7 +1078,7 @@ def find_group(name: str, recursive: bool = True, ctx: Context = None) -> str:
 
     # 2) 退回：你參與過的定期會議湊名單
     try:
-        key = auth[1]
+        key = _user_key(auth)
         hit = _GROUPS_CACHE.get(key)
         if hit and time.time() - hit[0] < _CONTACTS_TTL:
             groups = hit[1]
@@ -1105,7 +1112,7 @@ def _resolve_person(auth, name):
     name = (name or "").strip()
     if "@" in name:
         return name.lower(), None
-    key = auth[1]
+    key = _user_key(auth)
     hit = _CONTACTS_CACHE.get(key)
     if hit and time.time() - hit[0] < _CONTACTS_TTL:
         contacts = hit[1]
