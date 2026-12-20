@@ -2,11 +2,15 @@
 
 最後更新：2026-12-20（1.28.2：安全與效能 review 的修正）
 
+## 2026-12-20 MCP SDK 升到 2.4.x
+- `requirements.txt` 的 `mcp[cli]` 從 `~=2.3.0` 改成 `~=2.4.0`（README 的安裝指令一起改）。
+  用 2.4.0 跑過 `test_m2k.py`、`test_oauth.py`、`smoke_mcp.py` 全過。下次發版才會進正式站。
+
 ## 2026-12-20 套件更新：行事曆 UI 的建置工具補安全修正
 - `apps/calendar`：vite 8.3.5 → 8.4.4、cross-spawn 7.0.6 → 7.1.2（`npm audit` 兩個 critical 歸零；
   都是建置工具，漏洞在 dev server 與 Windows 上啟動子程序，不在出貨的 UI 裡），其餘照 package.json 範圍內更新
   （ext-apps 1.7.5、vite-plugin-singlefile 2.3.4）。`dist/calendar.html` 重新建置。
-- Python 相依 `pip-audit` 無已知漏洞。待決定的大版本：mcp 2.4（requirements 刻意鎖 2.3.x）、
+- Python 相依 `pip-audit` 無已知漏洞。待決定的大版本：
   ext-apps 2.x、TypeScript 7、jsdom 31、base image Python 3.12 → 3.13。
 
 ## 2026-12-20 發版 1.28.2
