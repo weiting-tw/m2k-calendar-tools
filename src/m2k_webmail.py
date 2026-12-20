@@ -161,6 +161,23 @@ _session_cache = {}           # (帳號, 密碼指紋, 閘門 cookie 指紋) -> 
 _session_lock = threading.Lock()
 
 
+# 同一組憑證的登入一次只送一個：並行的工具呼叫（例如一次查好幾個人）同時沒命中快取時，
+# 後到的等前一個登入的結果，不再各自 POST 密碼。密碼錯時這很要緊——每多送一次錯誤密碼，
+# 都離上游封鎖本伺服器 IP 更近一步（見 m2k_guard.AUTH_FAIL_LIMIT）
+_login_locks: dict = {}       # 同 _session_cache 的 key -> threading.Lock
+
+
+def _login_lock(key):
+    with _session_lock:
+        lk = _login_locks.get(key)
+        if lk is None:
+            if len(_login_locks) > 1000:
+                for old in [k for k, v in _login_locks.items() if not v.locked()]:
+                    del _login_locks[old]
+            lk = _login_locks[key] = threading.Lock()
+        return lk
+
+
 # 登入失敗也快取一小段時間：SSO 閘門擋著時每次工具呼叫都再 POST 一次密碼毫無意義，
 # 還會讓共用的來源 IP 白白多一筆登入請求（force 也一樣——剛失敗就強制重登只會再失敗）
 _LOGIN_FAIL_TTL = 120
@@ -322,20 +339,34 @@ def session_cookie(auth, force=False, gate="", track=True):
             hit = _session_cache.get(key)
             if hit and hit[1] > now:
                 return hit[0]
-    try:
-        ck = login_cookie(auth, gate, track)      # 不在鎖內做網路呼叫
-    except M2KError as err:
-        if not getattr(err, "transient", False):     # 連線錯誤沒送出密碼，不必快取
-            with _session_lock:
-                if len(_login_fail_cache) > 1000:
-                    for old in [x for x, (_m, t) in _login_fail_cache.items() if t <= now]:
-                        del _login_fail_cache[old]
-                _login_fail_cache[key] = (str(err), now + getattr(err, "retry_after", _LOGIN_FAIL_TTL))
-        raise
-    with _session_lock:
-        _session_cache[key] = (ck, now + _SESSION_TTL)
-        _login_fail_cache.pop(key, None)
-    return ck
+    with _login_lock(key):
+        # 等鎖期間別人可能已經登入好（或失敗）：再看一次。force 時只認「這次呼叫開始之後」才存的
+        with _session_lock:
+            bad = _login_fail_cache.get(key)
+            if bad and bad[1] > now:
+                raise M2KError(bad[0])
+            hit = _session_cache.get(key)
+            if hit and hit[1] > now and (not force or hit[1] - _SESSION_TTL >= now):
+                return hit[0]
+        try:
+            ck = login_cookie(auth, gate, track)      # 不在 _session_lock 內做網路呼叫
+        except M2KError as err:
+            if not getattr(err, "transient", False):     # 連線錯誤沒送出密碼，不必快取
+                done = time.time()
+                with _session_lock:
+                    if len(_login_fail_cache) > 1000:
+                        for old in [x for x, (_m, t) in _login_fail_cache.items() if t <= done]:
+                            del _login_fail_cache[old]
+                    _login_fail_cache[key] = (str(err), done + getattr(err, "retry_after", _LOGIN_FAIL_TTL))
+            raise
+        done = time.time()
+        with _session_lock:
+            if len(_session_cache) > 1000:            # 過期的不會再用到，別讓記憶體一直長
+                for old in [x for x, (_c, t) in _session_cache.items() if t <= done]:
+                    del _session_cache[old]
+            _session_cache[key] = (ck, done + _SESSION_TTL)
+            _login_fail_cache.pop(key, None)
+        return ck
 
 
 def _sched_get(cookie, email, st, et):
