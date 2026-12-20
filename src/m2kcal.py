@@ -49,6 +49,8 @@ from m2k_core import (
     clear_notes as clear_notes,
     note as note,
     take_notes as take_notes,
+    SCHED_WORKERS as SCHED_WORKERS,
+    run_parallel as run_parallel,
 )
 from m2k_ics import (
     parse_when as parse_when,
