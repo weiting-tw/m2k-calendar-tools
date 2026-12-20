@@ -2,6 +2,11 @@
 
 最後更新：2026-12-19（1.28.1：時區、快取、小 bug 修正與 CI／重構）
 
+## 2026-12-20 stdio 模式沒設帳密時明講，不跑互動輸入
+- `m2kcal.creds()`：不是在終端機執行、又沒設 `M2K_USER`／`M2K_PASS` 時丟 M2KError 說要設。
+  原本會呼叫 `input()`，在 stdio 模式的 MCP server 裡會吃掉用戶端送來的協定訊息、server 卡住。
+  CLI 在終端機執行時照舊互動詢問。測試在 `tests/test_m2k.py` 第 47 段。
+
 ## 2026-12-20 效能：同事行程、共同空檔、與會者健檢改成同時查幾位
 - 新增 `m2kcal.run_parallel`（`m2k_core`）：最多 `SCHED_WORKERS`＝6 個請求同時打排程端點。
   查 30 位同事、驗 80 位與會者原本是一個一個來，現在約快 6 倍；warning（note）會搬回呼叫端。

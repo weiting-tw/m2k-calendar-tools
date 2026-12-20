@@ -5684,4 +5684,20 @@ try:
 finally:
     m2kcal.fetch_schedule, m2kcal.connect = _sv46
 
+# 47) stdio 模式沒設帳密 → 明講要設，不跑互動輸入（stdin 是 MCP 協定本身）
+_sv47 = (dict(os.environ), m2kcal._CREDS, m2kcal._interactive)
+try:
+    m2kcal._CREDS = None
+    os.environ.pop("M2K_USER", None); os.environ.pop("M2K_PASS", None)
+    m2kcal._interactive = lambda: False
+    _e47 = ""
+    try: m2kcal.creds()
+    except m2kcal.M2KError as e: _e47 = str(e)
+    check("creds：不是終端機又沒設帳密 → M2KError 點名 M2K_USER／M2K_PASS", "M2K_USER" in _e47 and "M2K_PASS" in _e47)
+    os.environ["M2K_USER"], os.environ["M2K_PASS"] = "me@example.com", "pw"
+    check("creds：有設帳密照常回傳", m2kcal.creds()[1:] == ("me@example.com", "pw"))
+finally:
+    os.environ.clear(); os.environ.update(_sv47[0])
+    m2kcal._CREDS, m2kcal._interactive = _sv47[1], _sv47[2]
+
 print("\n全部通過 ✅")

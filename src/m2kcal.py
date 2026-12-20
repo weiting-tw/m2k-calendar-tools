@@ -239,12 +239,22 @@ def load_dotenv(path=None):
 _CREDS = None
 
 
+def _interactive() -> bool:
+    try:
+        return sys.stdin.isatty()
+    except (AttributeError, ValueError):     # stdin 被關掉或換成沒有 isatty 的物件
+        return False
+
+
 def creds():
     """回傳 (url, user, pwd)，快取；缺就互動輸入。"""
     global _CREDS
     if _CREDS:
         return _CREDS
     url = os.environ.get("M2K_URL", DEFAULT_URL)
+    if not (os.environ.get("M2K_USER") and os.environ.get("M2K_PASS")) and not _interactive():
+        # stdio 模式的 MCP server：stdin 是協定本身，input() 會吃掉用戶端的訊息、server 卡住
+        raise M2KError("沒有設定帳密：請在環境變數或 .env 設 M2K_USER 與 M2K_PASS（應用程式專用密碼）。")
     user = os.environ.get("M2K_USER") or input("Mail2000 帳號 (e.g. name@example.com): ").strip()
     pwd = os.environ.get("M2K_PASS") or getpass.getpass("應用程式專用密碼 (輸入不會顯示): ")
     _CREDS = (url, user, pwd)
