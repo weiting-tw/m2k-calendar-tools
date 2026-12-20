@@ -5561,4 +5561,46 @@ try:
 finally:
     m2kcal.session_cookie, m2kcal.fetch_schedule, m2kcal.connect = _sv44
 
+# 45) 同一組憑證並行登入只送一次（密碼錯時不連送好幾次錯誤密碼）
+import threading as _th45
+import m2k_webmail as _wm45
+_sv45 = _wm45.login_cookie
+_calls45 = []
+_go45 = _th45.Event()
+def _slow_login45(auth, gate="", track=True):
+    _calls45.append(auth[2])
+    _go45.wait(2)
+    if auth[2] == "bad":
+        raise m2kcal.M2KError("帳密可能不對")
+    return "key=K" + str(len(_calls45))
+_wm45.login_cookie = _slow_login45
+try:
+    for _pw45 in ("good", "bad"):
+        _wm45._session_cache.clear(); _wm45._login_fail_cache.clear(); _calls45.clear(); _go45.clear()
+        _out45 = []
+        def _run45(pw=_pw45):
+            try: _out45.append(_wm45.session_cookie(("u", "me@example.com", pw)))
+            except m2kcal.M2KError as e: _out45.append("ERR:" + str(e))
+        _ts45 = [_th45.Thread(target=_run45) for _ in range(5)]
+        for _t in _ts45: _t.start()
+        time.sleep(0.2); _go45.set()
+        for _t in _ts45: _t.join(5)
+        check(f"並行 5 個呼叫（密碼{'對' if _pw45 == 'good' else '錯'}）只送一次登入",
+              len(_calls45) == 1 and len(_out45) == 5 and len(set(_out45)) == 1)
+    # force：等鎖時別人剛換好的算數，換好之前就存在的舊 cookie 不算
+    _wm45._session_cache.clear(); _wm45._login_fail_cache.clear(); _calls45.clear(); _go45.set()
+    _k45 = _wm45._cred_key("me@example.com", "good") + ("",)
+    _wm45._session_cache[_k45] = ("key=OLD", time.time() + 300)
+    check("force 不拿換好之前就在的舊 cookie", _wm45.session_cookie(("u", "me@example.com", "good"), force=True) != "key=OLD"
+          and len(_calls45) == 1)
+    # 快取超過上限時清掉過期的
+    _wm45._session_cache.clear()
+    for _i in range(1001):
+        _wm45._session_cache[("x%d" % _i, "", "")] = ("c", 0)
+    _wm45.session_cookie(("u", "me@example.com", "good"))
+    check("session 快取超過上限時清掉過期項目", len(_wm45._session_cache) == 1)
+finally:
+    _wm45.login_cookie = _sv45
+    _wm45._session_cache.clear(); _wm45._login_fail_cache.clear()
+
 print("\n全部通過 ✅")
