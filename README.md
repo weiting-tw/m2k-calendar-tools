@@ -183,7 +183,7 @@ HTTP（Basic）模式不套用——那裡任何人都能帶假帳密，套用�
 `cd apps/calendar && npm install && npm run build`。
 
 ```bash
-pip install "mcp[cli]~=2.3.0" caldav icalendar requests
+pip install "mcp[cli]~=2.4.0" caldav icalendar requests
 ```
 
 **Claude Desktop**（`claude_desktop_config.json`）：
