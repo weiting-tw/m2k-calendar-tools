@@ -2,6 +2,13 @@
 
 最後更新：2026-12-20（1.28.2：安全與效能 review 的修正）
 
+## 2026-12-20 套件更新：行事曆 UI 的建置工具補安全修正
+- `apps/calendar`：vite 8.3.5 → 8.4.4、cross-spawn 7.0.6 → 7.1.2（`npm audit` 兩個 critical 歸零；
+  都是建置工具，漏洞在 dev server 與 Windows 上啟動子程序，不在出貨的 UI 裡），其餘照 package.json 範圍內更新
+  （ext-apps 1.7.5、vite-plugin-singlefile 2.3.4）。`dist/calendar.html` 重新建置。
+- Python 相依 `pip-audit` 無已知漏洞。待決定的大版本：mcp 2.4（requirements 刻意鎖 2.3.x）、
+  ext-apps 2.x、TypeScript 7、jsdom 31、base image Python 3.12 → 3.13。
+
 ## 2026-12-20 發版 1.28.2
 - 包含下面幾筆（#50–#53）：來源 IP 只信自家代理、登入頁跳脫、同一組憑證並行登入只送一次、
   同事行程並行查、stdio 沒設帳密時明講。CI 會發佈 `m2k-calendar:1.28.2` 與 `m2k-gate-renew:1.28.2`（兩個都會更新 `:latest`）。
