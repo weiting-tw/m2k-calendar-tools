@@ -5602,5 +5602,86 @@ try:
 finally:
     _wm45.login_cookie = _sv45
     _wm45._session_cache.clear(); _wm45._login_fail_cache.clear()
+# 46) 同事行程同時查好幾位（run_parallel），過期只重換一次、只重查過期的
+import threading as _th46
+_act46, _peak46, _lk46 = [0], [0], _th46.Lock()
+def _slow46(x):
+    with _lk46:
+        _act46[0] += 1; _peak46[0] = max(_peak46[0], _act46[0])
+    time.sleep(0.05)
+    with _lk46:
+        _act46[0] -= 1
+    if x == "boom":
+        raise ValueError("壞了")
+    m2kcal.note("記一筆 " + x)
+    return x.upper()
+m2kcal.take_notes()
+m2kcal.note("原本就有的")
+_r46 = m2kcal.run_parallel(_slow46, ["a", "b", "c", "d", "e", "f", "g", "boom"])
+check("run_parallel：同時跑（不是一個一個來），上限 SCHED_WORKERS", 1 < _peak46[0] <= m2kcal.SCHED_WORKERS)
+check("run_parallel：每個 item 各自的結果或例外", _r46["a"] == (True, "A") and not _r46["boom"][0]
+      and isinstance(_r46["boom"][1], ValueError))
+_n46 = m2kcal.take_notes()
+check("run_parallel：worker 記的警告搬回呼叫端，原本的也還在", "原本就有的" in _n46 and "記一筆 g" in _n46)
+m2kcal.note("原本就有的")
+m2kcal.run_parallel(_slow46, ["solo"])
+check("run_parallel：只有一個 item（同 thread 跑）也不吃掉原本的警告",
+      {"原本就有的", "記一筆 solo"} <= set(m2kcal.take_notes()))
+
+_sv46 = (m2kcal.fetch_schedule, m2kcal.connect)
+_seen46 = []
+def _fs46(cookie, email, s, e):
+    _seen46.append((cookie, email))
+    if cookie == "old" and email.startswith("exp"):
+        raise m2kcal.M2KSessionExpired("webmail Cookie 無效或已過期（HTTP 410）")
+    if email == "ghost@example.com":
+        raise m2kcal.M2KNoAccount("查無此帳號")
+    return []
+m2kcal.fetch_schedule = _fs46
+m2kcal.connect = lambda auth: object()
+try:
+    _ref46 = []
+    _src46 = m2kfree.live_busy_source(("u", "me@example.com", "pw"), cookie="old",
+                                      refresh_cookie=lambda: _ref46.append(1) or "new")
+    _ppl46 = ["exp1@example.com", "exp2@example.com", "ok@example.com", "ghost@example.com"]
+    _b46, _u46 = _src46(_ppl46, dt.datetime(2026, 10, 1), dt.datetime(2026, 10, 2))
+    check("共同空檔：兩位都過期 → 只重換一次，只重查那兩位",
+          _ref46 == [1] and sorted(em for ck, em in _seen46 if ck == "new") == ["exp1@example.com", "exp2@example.com"])
+    check("共同空檔：並行查完結果照舊（查到的算忙碌、查無的標查無）",
+          {"exp1@example.com", "exp2@example.com", "ok@example.com"} <= set(_b46)
+          and _u46 == {"ghost@example.com": m2kfree.NO_ACCOUNT})
+    if srv:
+        _svc46 = srv._cookie_refresh
+        _seen46.clear()
+        srv._cookie_refresh = lambda ctx, tail="": _ref46.append(2) or "new"
+        try:
+            _o46, _d46 = srv._others_schedule("old", _ppl46, None, None, ctx=object())
+            check("同事行程：過期的重換一次後查到，查無的保留 M2KNoAccount",
+                  _ref46.count(2) == 1 and _o46["exp1@example.com"] == [] and _o46["exp2@example.com"] == []
+                  and isinstance(_o46["ghost@example.com"], m2kcal.M2KNoAccount) and _d46 == [])
+            srv._cookie_refresh = lambda ctx, tail="": (_ for _ in ()).throw(m2kcal.M2KError("共用閘門失效"))
+            _o46, _ = srv._others_schedule("old", _ppl46, None, None, ctx=object())
+            check("同事行程：重換失敗 → 過期的人都顯示重換失敗的原因",
+                  str(_o46["exp1@example.com"]) == "共用閘門失效" == str(_o46["exp2@example.com"])
+                  and _o46["ok@example.com"] == [])
+            _r46b = None
+            try:
+                srv._others_schedule("x", ["a@example.com"], None, None,
+                                     fetch=lambda ck, em, s, e: (_ for _ in ()).throw(KeyError("bug")))
+            except KeyError:
+                _r46b = "raised"
+            check("同事行程：不是 M2KError 的例外照常往外丟（不當成某人查不到）", _r46b == "raised")
+        finally:
+            srv._cookie_refresh = _svc46
+        _sc46 = m2kcal.session_cookie
+        m2kcal.session_cookie = lambda auth, force=False, gate="": "old"
+        try:
+            _miss46, _ok46 = srv._missing_accounts(("u", "me@example.com", "pw"),
+                                                   ["ghost@example.com", "ok@example.com", "ghost@example.com"])
+            check("_missing_accounts：並行查，查無的只列一次", _miss46 == ["ghost@example.com"] and _ok46)
+        finally:
+            m2kcal.session_cookie = _sc46
+finally:
+    m2kcal.fetch_schedule, m2kcal.connect = _sv46
 
 print("\n全部通過 ✅")

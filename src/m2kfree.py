@@ -155,28 +155,26 @@ def live_busy_source(auth, *, cookie="", refresh_cookie=None, calendar=None):
             shown, dropped = others[:m2kcal.MAX_SCHED_PEOPLE], others[m2kcal.MAX_SCHED_PEOPLE:]
             for em in dropped:
                 unavailable[em] = OVER_LIMIT
-            cur, relogged = cookie, False
+
+            def fetch_all(ck, ems):
+                return m2kcal.run_parallel(
+                    lambda em: m2kcal.busy_periods(m2kcal.fetch_schedule(ck, em, start, end)), ems)
+
+            got = fetch_all(cookie, shown)
+            # session 過期且拿得到新的 → 重換一次，只重查過期的那幾位
+            expired = [em for em, (ok, v) in got.items()
+                       if not ok and isinstance(v, m2kcal.M2KSessionExpired)]
+            if expired and refresh_cookie:
+                fresh = (refresh_cookie() or "").strip()
+                if fresh and fresh != cookie:
+                    got.update(fetch_all(fresh, expired))
             for em in shown:
-                try:
-                    busy_by[em] = m2kcal.busy_periods(
-                        m2kcal.fetch_schedule(cur, em, start, end))
-                except m2kcal.M2KError as err:
-                    # session 過期且拿得到新的 → 重換一次再試這人
-                    if refresh_cookie and not relogged and isinstance(err, m2kcal.M2KSessionExpired):
-                        relogged = True
-                        fresh = (refresh_cookie() or "").strip()
-                        if fresh and fresh != cur:
-                            cur = fresh
-                            try:
-                                busy_by[em] = m2kcal.busy_periods(
-                                    m2kcal.fetch_schedule(cur, em, start, end))
-                                continue
-                            except m2kcal.M2KError as err2:
-                                err = err2
-                    unavailable[em] = (NO_ACCOUNT if isinstance(err, m2kcal.M2KNoAccount)
+                ok, v = got[em]
+                if ok:
+                    busy_by[em] = v
+                else:
+                    unavailable[em] = (NO_ACCOUNT if isinstance(v, m2kcal.M2KNoAccount)
                                        else LOOKUP_FAILED)
-                except Exception:
-                    unavailable[em] = LOOKUP_FAILED
         else:
             shared, missing = m2kcal.busy_from_shared(principal, others, start, end)
             busy_by.update(shared)

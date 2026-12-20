@@ -68,3 +68,36 @@ def take_notes() -> list[str]:
     items = getattr(_notes, "items", None) or []
     _notes.items = []
     return items
+
+
+SCHED_WORKERS = 6        # 一次對上游同時發幾個請求：查 30 人從循序的數秒降到一秒左右，又不至於灌爆上游
+
+
+def run_parallel(fn, items, workers=SCHED_WORKERS) -> dict:
+    """對每個 item 呼叫 fn(item)，最多 workers 個同時跑。回 {item: (成功?, 結果或例外)}。
+    item 要可雜湊且不重複。worker thread 裡記的警告（note）會搬回呼叫端的 thread。"""
+    items = list(items)
+
+    def one(x):
+        clear_notes()
+        try:
+            return x, True, fn(x), take_notes()
+        except Exception as e:
+            return x, False, e, take_notes()
+
+    if len(items) <= 1 or workers <= 1:
+        # 同一個 thread 跑：one() 會清掉呼叫端原本的警告，先存起來、最後放回
+        kept = take_notes()
+        done = [one(x) for x in items]
+        for n in kept:
+            note(n)
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=min(workers, len(items))) as ex:
+            done = list(ex.map(one, items))
+    out = {}
+    for x, ok, v, notes in done:
+        out[x] = (ok, v)
+        for n in notes:
+            note(n)
+    return out

@@ -193,7 +193,7 @@ def _no_session_detail() -> str:
 
 
 def _others_schedule(cookie, emails, s, e, ctx=None, fetch=None):
-    """逐一查同事行程。回 ({email: 事件清單 或 M2KError}, 被人數上限截掉的 email 清單)。
+    """查同事行程（同時查幾位，見 m2kcal.run_parallel）。回 ({email: 事件清單 或 M2KError}, 被人數上限截掉的 email 清單)。
     cookie 是自動換來的、中途過期時，用 ctx 重換一次再重試（貼上來的 cookie 不重換）。
     fetch 預設走排程端點；公用行事曆傳 m2kcal.fetch_public（emails 換成行事曆 id）。"""
     fetch = fetch or m2kcal.fetch_schedule
@@ -203,28 +203,26 @@ def _others_schedule(cookie, emails, s, e, ctx=None, fetch=None):
         if k and k not in seen:
             seen.add(k); todo.append(k)
     shown, dropped = todo[:m2kcal.MAX_SCHED_PEOPLE], todo[m2kcal.MAX_SCHED_PEOPLE:]
-    out, relogged, relog_err = {}, False, None
-    for em in shown:
+
+    def fetch_all(ck, ems):
+        got = m2kcal.run_parallel(lambda em: fetch(ck, em, s, e), ems)
+        for em in ems:                   # 只吞 M2KError（照原本）；其他例外照常往外丟
+            if not got[em][0] and not isinstance(got[em][1], m2kcal.M2KError):
+                raise got[em][1]
+        return {em: v for em, (_ok, v) in got.items()}
+
+    out = fetch_all(cookie, shown)
+    # session 過期且是自動換來的 → 重換一次，只重查過期的那幾位
+    expired = [em for em in shown if isinstance(out[em], m2kcal.M2KSessionExpired)]
+    if ctx is not None and expired:
         try:
-            out[em] = fetch(cookie, em, s, e)
-        except m2kcal.M2KError as err:
-            # session 過期且是自動換來的 → 重換一次再試這人
-            if ctx is not None and isinstance(err, m2kcal.M2KSessionExpired):
-                if not relogged:
-                    relogged = True
-                    try:
-                        fresh = _cookie_refresh(ctx)
-                    except m2kcal.M2KError as err2:
-                        relog_err, fresh = err2, ""      # 重換失敗的真正原因，之後同樣過期的人都顯示它
-                    if fresh.strip() and fresh != cookie:
-                        cookie = fresh
-                        try:
-                            out[em] = fetch(cookie, em, s, e); continue
-                        except m2kcal.M2KError as err2:
-                            err = err2
-                if relog_err:
-                    err = relog_err
-            out[em] = err
+            fresh = _cookie_refresh(ctx)
+        except m2kcal.M2KError as err2:
+            fresh = ""
+            for em in expired:           # 重換失敗的真正原因，同樣過期的人都顯示它
+                out[em] = err2
+        if fresh.strip() and fresh != cookie:
+            out.update(fetch_all(fresh, expired))
     return out, dropped
 
 
@@ -953,15 +951,10 @@ def _missing_accounts(auth, attendees, gate="") -> tuple[list[str], bool]:
         return [], False
     s = dt.datetime.now()
     e = s + dt.timedelta(days=1)
-    missing = []
-    for em in attendees[:_VET_MAX]:
-        try:
-            m2kcal.fetch_schedule(cookie, em, s, e)
-        except m2kcal.M2KError as err:
-            if isinstance(err, m2kcal.M2KNoAccount):
-                missing.append(em)
-        except Exception:
-            pass          # 網路/逾時不代表帳號不存在，別誤擋
+    ems = list(dict.fromkeys(attendees[:_VET_MAX]))
+    got = m2kcal.run_parallel(lambda em: m2kcal.fetch_schedule(cookie, em, s, e), ems)
+    # 只有 M2KNoAccount 算查無；網路/逾時不代表帳號不存在，別誤擋
+    missing = [em for em in ems if not got[em][0] and isinstance(got[em][1], m2kcal.M2KNoAccount)]
     return missing, True
 
 
